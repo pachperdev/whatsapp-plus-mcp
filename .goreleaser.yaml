@@ -1,7 +1,7 @@
 # Publicación de binarios precompilados del bridge (sin CGO: cross-compila trivial).
 # Se dispara desde .github/workflows/release.yml en cada tag v*; los assets siguen la
 # convención whatsapp-bridge-<os>-<arch>[.exe] que consume el supervisor Python
-# (whatsapp_mcp/bridge.py: _platform_asset_name + _download_release_binary).
+# (whatsapp_mcp/supervisor.py: _platform_asset_name + _download_release_binary).
 version: 2
 
 project_name: whatsapp-bridge

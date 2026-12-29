@@ -11,6 +11,31 @@ Forked from [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp).
 
 ## [Unreleased]
 
+### Changed
+
+- **whatsmeow updated to 2026-12-22** (from 2026-07-20). Required, not cosmetic: WhatsApp now
+  rejects the previous version with `405 Client outdated`, so new logins no longer worked.
+  All other Go and Python dependencies updated too; Go 1.26 is now the minimum. `mcp` stays
+  capped below 2 on purpose (the v2 migration is separate work).
+- `block_contact` / `unblock_contact` use whatsmeow's own blocklist API, which now speaks the
+  LID format, instead of a hand-built IQ sent through `DangerousInternals`.
+- Bridge supervisor split out of `bridge.py` into `supervisor.py`; `bridge.py` is now only the
+  HTTP client. No change to tools or their behaviour.
+- Bridge startup failures now exit with code 1 instead of 0.
+
+### Fixed
+
+- **Two bridges could connect with the same session**: with the port taken, the second
+  process logged the error and connected to WhatsApp anyway. It now exits before connecting.
+- **`/api/shutdown` was ignored during QR login and while connecting**; it, Ctrl+C and SIGTERM
+  now stop the process in every phase, even if the network never answers.
+- **History sync dropped text**: media captions were lost, and locations, contacts and
+  ephemeral messages were skipped. It now uses the same extractor as live capture.
+- History sync no longer writes message contents to the log.
+- "Client outdated" and "stream replaced" are recorded in `last_connect_failure` while the
+  bridge is running. If WhatsApp rejects the version at startup the bridge exits, so the reason
+  is only in `bridge.log`.
+
 ### Added
 
 - **`transcribe_audio_message` tool (#67)**: local speech-to-text for voice notes /

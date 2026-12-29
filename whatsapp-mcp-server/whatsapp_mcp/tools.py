@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
 
-from whatsapp_mcp import bridge, db, transcription
+from whatsapp_mcp import bridge, db, supervisor, transcription
 from whatsapp_mcp.models import Chat, Contact, MessageContext
 
 # Initialize FastMCP server
@@ -1004,7 +1004,7 @@ def login_with_qr(open_preview: bool = True) -> List[Any]:
     Args:
         open_preview: Also open the QR in the local image viewer (default True)
     """
-    result = bridge.acquire_login_qr()
+    result = supervisor.acquire_login_qr()
     if not result.get("ok"):
         return [f"❌ No se pudo iniciar el login: {result.get('message', 'error desconocido')}"]
     if result.get("logged_in"):
@@ -1028,7 +1028,7 @@ def login_with_qr(open_preview: bool = True) -> List[Any]:
         if path:
             # Rotación proactiva: el watcher regenera el archivo del preview con cada
             # código nuevo hasta que el usuario escanee (o el canal muera).
-            bridge.start_qr_preview_watcher(
+            supervisor.start_qr_preview_watcher(
                 lambda png: _open_image_preview(png, foreground=False),
                 initial_code=qr.get("code", ""),
             )
