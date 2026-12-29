@@ -1,5 +1,5 @@
 # Publica binarios precompilados del bridge en GitHub Releases con cada tag v*.
-# El supervisor Python (whatsapp_mcp/bridge.py) los descarga y verifica por SHA256,
+# El supervisor Python (whatsapp_mcp/supervisor.py) los descarga y verifica por SHA256,
 # eliminando el requisito de toolchain Go para los usuarios del plugin.
 name: Release
 
