@@ -6,10 +6,12 @@ la primera vez (a BRIDGE_BIN_PATH) y dar un error accionable si no hay toolchain
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
 
 import pytest
 
@@ -468,3 +470,35 @@ def test_ensure_bridge_no_repite_una_actualizacion_fallida(tmp_path, monkeypatch
     fake.running = None
     supervisor_mod.ensure_bridge()
     assert fake.calls == ["fetch", "fetch", "spawn"]
+
+
+def _session_db(path, devices):
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("CREATE TABLE whatsmeow_device (jid TEXT)")
+        conn.executemany("INSERT INTO whatsmeow_device VALUES (?)", [("x@s.whatsapp.net",)] * devices)
+
+
+@pytest.mark.parametrize("version", ["", "1.2.0"])
+@pytest.mark.parametrize(
+    "devices, starts",
+    [(1, True), (0, False), (None, False)],
+    ids=["vinculada", "sin_vincular", "sin_store"],
+)
+def test_al_iniciar_solo_arranca_el_bridge_con_una_cuenta_vinculada(
+    tmp_path, monkeypatch, version, devices, starts
+):
+    """Sin cuenta, arrancarlo abriria un emparejamiento por QR que nadie pidio."""
+    db = tmp_path / "whatsapp.db"
+    if devices is not None:
+        _session_db(db, devices)
+    calls = []
+    monkeypatch.setattr(supervisor_mod, "WHATSAPP_DB_PATH", str(db))
+    monkeypatch.setattr(supervisor_mod, "BRIDGE_VERSION", version)
+    monkeypatch.setattr(
+        supervisor_mod, "ensure_bridge", lambda: calls.append("ensure") or {"ok": True}
+    )
+    monkeypatch.setattr(supervisor_mod, "update_bridge", lambda: calls.append("update") or (True, ""))
+    supervisor_mod.start_bridge_in_background().join(5)
+    # ensure_bridge ya actualiza; sin cuenta, el plugin conserva solo la actualizacion.
+    assert calls == (["ensure"] if starts else ["update"] if version else [])
+    assert db.exists() is (devices is not None), "consultar la sesion no debe crear el store"

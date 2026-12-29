@@ -17,6 +17,7 @@ import subprocess
 import threading
 import time
 from contextlib import closing, contextmanager
+from pathlib import Path
 from typing import Any, Dict, Iterator, Tuple
 
 import requests
@@ -29,6 +30,7 @@ from whatsapp_mcp.config import (
     BRIDGE_VERSION,
     RELEASE_REPO,
     STORE_DIR,
+    WHATSAPP_DB_PATH,
     logger,
 )
 
@@ -450,17 +452,38 @@ def _stop_old_bridge(st: Dict[str, Any], shutdown_wait_s: float) -> Tuple[bool, 
     return True, ""
 
 
-def start_background_update() -> None:
-    """Actualiza el bridge sin demorar el arranque del server MCP."""
-    if not BRIDGE_VERSION:
-        return
+def _has_linked_account() -> bool:
+    """True si el store guarda una cuenta vinculada. Solo lectura: no crea el archivo."""
+    try:
+        uri = f"{Path(WHATSAPP_DB_PATH).absolute().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
+            return conn.execute("SELECT 1 FROM whatsmeow_device LIMIT 1").fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+
+def start_bridge_in_background() -> threading.Thread:
+    """Deja el bridge al dia y en marcha sin demorar el arranque del server MCP.
+
+    Cerrar el cliente puede cerrar tambien el bridge: sin esto no se recibirian mensajes
+    hasta el siguiente login. Sin cuenta vinculada no se lanza, porque abriria un QR.
+    """
 
     def run() -> None:
-        ok, msg = update_bridge()
+        if _has_linked_account():
+            with _login_lock:  # un login simultaneo lanzaria un segundo bridge
+                result = ensure_bridge()
+            ok, msg = result["ok"], result.get("message", "")
+        elif BRIDGE_VERSION:
+            ok, msg = update_bridge()
+        else:
+            return
         if not ok:
-            logger.warning(f"bridge sin actualizar: {msg}")
+            logger.warning(f"el bridge no quedo listo al iniciar: {msg}")
 
-    threading.Thread(target=run, name="bridge-update", daemon=True).start()
+    thread = threading.Thread(target=run, name="bridge-start", daemon=True)
+    thread.start()
+    return thread
 
 
 # Tras un fallo, no repetir la descarga y la espera en cada llamada mientras haya bridge.

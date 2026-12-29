@@ -18,6 +18,9 @@ Forked from [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp).
   the server replaces one older than the plugin (release `v<plugin version>`, or a local build)
   and restarts it with the session preserved. It never downgrades, and leaves running `dev` builds and
   an explicit `WHATSAPP_BRIDGE_BIN` alone. Releases must be tagged with the plugin version.
+- **The server now starts the bridge when it starts**, if an account is already linked. Closing
+  Claude could also stop the bridge, and nothing received messages until the next
+  `login_with_qr`. Without a linked account nothing is launched, so no QR pairing opens unasked.
 
 ### Changed
 

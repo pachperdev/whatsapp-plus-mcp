@@ -5,7 +5,7 @@ from whatsapp_mcp.tools import mcp
 
 
 def main():
-    # El bridge es un proceso aparte que sobrevive a las actualizaciones del plugin.
-    supervisor.start_background_update()
+    # El bridge es un proceso aparte: puede seguir en una version anterior o no estar en marcha.
+    supervisor.start_bridge_in_background()
     # Initialize and run the server
     mcp.run(transport="stdio")

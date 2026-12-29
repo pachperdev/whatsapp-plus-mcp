@@ -109,6 +109,8 @@ El agente llama a `login_with_qr` y el plugin hace el resto:
 3. Si hace falta login, abre el **QR en tu visor de imágenes** (canal principal: instantáneo y auto-refrescado en cada rotación) y también lo muestra en la conversación.
 4. Escaneas desde WhatsApp → **Ajustes → Dispositivos vinculados → Vincular un dispositivo**.
 
+Con la cuenta ya vinculada, el bridge arranca solo al abrir Claude.
+
 La sesión persiste ~20 días; después WhatsApp puede pedir re-vincular (mismo flujo, un escaneo).
 
 ## 🧰 Las 67 herramientas
