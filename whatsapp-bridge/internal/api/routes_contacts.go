@@ -137,7 +137,7 @@ func registerContactRoutes(mux *http.ServeMux, svc *wa.Service, client *whatsmeo
 		if req.Action == "unblock" {
 			action = events.BlocklistChangeActionUnblock
 		}
-		ok, err := svc.BlockViaLID(jid, action)
+		ok, err := svc.UpdateBlocklist(r.Context(), jid, action)
 		if err != nil {
 			respondErr(w, http.StatusInternalServerError, err.Error())
 			return

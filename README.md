@@ -38,7 +38,7 @@ Dos procesos cooperando en tu máquina:
 | Requisito | Para qué | Instalación |
 |-----------|----------|-------------|
 | [uv](https://docs.astral.sh/uv/) | Ejecutar el servidor MCP Python | `brew install uv` |
-| [Go](https://go.dev/dl/) ≥ 1.25 *(opcional)* | Solo como fallback: el bridge se descarga precompilado desde GitHub Releases (verificado SHA256); Go únicamente hace falta si no hay release para tu plataforma | `brew install go` |
+| [Go](https://go.dev/dl/) ≥ 1.26 *(opcional)* | Solo como fallback: el bridge se descarga precompilado desde GitHub Releases (verificado SHA256); Go únicamente hace falta si no hay release para tu plataforma | `brew install go` |
 | [FFmpeg](https://ffmpeg.org/) *(opcional)* | Convertir audio a notas de voz (`send_audio_message`) | `brew install ffmpeg` |
 
 ## 🚀 Instalación

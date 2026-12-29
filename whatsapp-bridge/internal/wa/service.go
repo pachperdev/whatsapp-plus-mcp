@@ -15,13 +15,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"go.mau.fi/whatsmeow"
-	waBinary "go.mau.fi/whatsmeow/binary"
 	waCommon "go.mau.fi/whatsmeow/proto/waCommon"
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
@@ -822,80 +820,51 @@ func (s *Service) DownloadMedia(messageID, chatJID string) (bool, string, string
 	return true, mediaType, filename, absPath, nil
 }
 
-// BlockViaLID actualiza la blocklist replicando el formato NUEVO del protocolo de
-// WhatsApp (item por LID + pn_jid + dhash). El UpdateBlocklist de whatsmeow aun
-// envia el formato viejo (solo jid+action) y el server responde 400. Como sendIQ es
-// privado, enviamos el IQ con DangerousInternals().SendNode (no espera respuesta) y
-// verificamos el resultado con GetBlocklist. Ref: whatsmeow PR #1137.
-func (s *Service) BlockViaLID(jid types.JID, action events.BlocklistChangeAction) (bool, error) {
-	client := s.Client
-	ctx := context.Background()
-	var lidJID, pnJID types.JID
-	switch jid.Server {
-	case types.DefaultUserServer: // @s.whatsapp.net
-		pnJID = jid
-		lid, err := client.Store.LIDs.GetLIDForPN(ctx, jid)
-		if err != nil || lid.IsEmpty() {
-			info, ierr := client.GetUserInfo(ctx, []types.JID{jid})
-			if ierr != nil {
-				return false, fmt.Errorf("could not resolve LID: %v", ierr)
-			}
-			lid = info[jid].LID
-		}
-		if lid.IsEmpty() {
-			return false, fmt.Errorf("no LID found for %s", jid)
-		}
-		lidJID = lid
-	case types.HiddenUserServer: // @lid
-		lidJID = jid
-		if pn, err := client.Store.LIDs.GetPNForLID(ctx, jid); err == nil {
-			pnJID = pn
-		}
-	default:
+// UpdateBlocklist bloquea o desbloquea un contacto y confirma el resultado. whatsmeow
+// resuelve el LID y espera la respuesta del server; si esta no trae la lista (el server la
+// omite cuando el dhash enviado coincide) se vuelve a leer para confirmar.
+func (s *Service) UpdateBlocklist(ctx context.Context, jid types.JID, action events.BlocklistChangeAction) (bool, error) {
+	if jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer {
 		return false, fmt.Errorf("unsupported jid server: %s", jid.Server)
 	}
-
-	attrs := waBinary.Attrs{
-		"jid":    lidJID,
-		"action": string(action),
-		"dhash":  strconv.FormatInt(time.Now().UnixMilli(), 10),
-	}
-	if action == events.BlocklistChangeActionBlock && !pnJID.IsEmpty() {
-		attrs["pn_jid"] = pnJID
-	}
-	node := waBinary.Node{
-		Tag: "iq",
-		Attrs: waBinary.Attrs{
-			"id":    client.GenerateMessageID(),
-			"xmlns": "blocklist",
-			"type":  "set",
-			"to":    types.ServerJID,
-		},
-		Content: []waBinary.Node{{Tag: "item", Attrs: attrs}},
-	}
-	// DangerousInternals es la única vía para enviar este IQ con el formato nuevo: sendIQ de
-	// whatsmeow es privado y UpdateBlocklist aún manda el formato viejo (ver doc de la función).
-	if err := client.DangerousInternals().SendNode(ctx, node); err != nil { //nolint:staticcheck // API interna necesaria, sin equivalente público
-		return false, fmt.Errorf("send blocklist iq: %v", err)
-	}
-
-	// SendNode no espera la respuesta del IQ -> verificamos con GetBlocklist.
-	time.Sleep(900 * time.Millisecond)
-	bl, err := client.GetBlocklist(ctx)
+	current, err := s.Client.GetBlocklist(ctx, "")
 	if err != nil {
-		return false, fmt.Errorf("verify via GetBlocklist: %v", err)
+		return false, fmt.Errorf("get blocklist: %w", err)
 	}
-	inList := false
-	for _, b := range bl.JIDs {
-		if (lidJID.User != "" && b.User == lidJID.User) || (pnJID.User != "" && b.User == pnJID.User) {
-			inList = true
-			break
+	updated, err := s.Client.UpdateBlocklist(ctx, jid, action, current.DHash)
+	if err != nil {
+		return false, fmt.Errorf("update blocklist: %w", err)
+	}
+	if updated == nil {
+		if updated, err = s.Client.GetBlocklist(ctx, ""); err != nil {
+			return false, fmt.Errorf("verify via GetBlocklist: %w", err)
 		}
 	}
-	if action == events.BlocklistChangeActionBlock {
-		return inList, nil
+	// La lista viene por LID: comparar tambien por la otra identidad del contacto.
+	var alt types.JID
+	if jid.Server == types.DefaultUserServer {
+		alt, _ = s.Client.Store.LIDs.GetLIDForPN(ctx, jid)
+	} else {
+		alt, _ = s.Client.Store.LIDs.GetPNForLID(ctx, jid)
 	}
-	return !inList, nil // unblock: exito si ya NO esta en la lista
+	return blocklistContains(updated, jid, alt) == (action == events.BlocklistChangeActionBlock), nil
+}
+
+// blocklistContains indica si alguna de las identidades (LID o numero) esta en la lista.
+// Compara usuario y server: un LID y un telefono con los mismos digitos son distintos.
+func blocklistContains(bl *types.Blocklist, jids ...types.JID) bool {
+	for _, item := range bl.Items {
+		for _, jid := range jids {
+			if jid.User == "" {
+				continue
+			}
+			jid = jid.ToNonAD()
+			if item.LID.ToNonAD() == jid || item.PN.ToNonAD() == jid {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // GetChatName determines the appropriate name for a chat based on JID and other info
