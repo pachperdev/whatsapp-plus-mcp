@@ -1,6 +1,7 @@
 package wa
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -117,4 +118,24 @@ func TestHandleEventMessageRevoke(t *testing.T) {
 	s.HandleEvent(newRevokeEvent(chat, sender, "orig", ts.Add(time.Minute)))
 
 	assertRevokeTombstone(t, s, chat)
+}
+
+// Otra conexion con la misma sesion reemplaza a esta y whatsmeow NO reconecta: el motivo
+// debe quedar visible en /api/status.
+func TestHandleEventStreamReplaced(t *testing.T) {
+	s := newTestService(t)
+	s.HandleEvent(&events.StreamReplaced{})
+	if s.status.lastConnectFailure == "" || s.status.lastDisconnected.IsZero() {
+		t.Errorf("StreamReplaced debe registrarse, got failure=%q disconnected=%v",
+			s.status.lastConnectFailure, s.status.lastDisconnected)
+	}
+}
+
+// WhatsApp rechaza versiones viejas del cliente (405): el motivo debe llegar a /api/status.
+func TestHandleEventClientOutdated(t *testing.T) {
+	s := newTestService(t)
+	s.HandleEvent(&events.ClientOutdated{})
+	if !strings.Contains(s.status.lastConnectFailure, "client outdated") {
+		t.Errorf("lastConnectFailure = %q, debe mencionar client outdated", s.status.lastConnectFailure)
+	}
 }

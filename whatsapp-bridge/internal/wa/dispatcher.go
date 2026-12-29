@@ -66,6 +66,19 @@ func (s *Service) HandleEvent(evt interface{}) {
 		logger.Warnf("Disconnected from WhatsApp; auto-reconnect en curso...")
 		s.OnDisconnected()
 
+	case *events.StreamReplaced:
+		// Otra conexion con esta misma sesion tomo el lugar. whatsmeow no reconecta (seria
+		// un ping-pong entre ambas), asi que el motivo debe quedar visible en /api/status.
+		logger.Errorf("Stream replaced: otra conexion esta usando esta sesion; no se reconecta")
+		s.OnDisconnected()
+		s.OnConnectFailure("stream replaced: otra conexion esta usando esta sesion")
+
+	case *events.ClientOutdated:
+		// WhatsApp dejo de aceptar la version de whatsmeow compilada en este binario.
+		// Reintentar no sirve: hay que actualizar el bridge.
+		logger.Errorf("Client outdated: WhatsApp rechaza esta version; hay que actualizar el bridge")
+		s.OnConnectFailure("client outdated: WhatsApp rechaza esta version del bridge; hay que actualizarlo")
+
 	case *events.LoggedOut:
 		logger.Warnf("Device logged out (reason=%s, onConnect=%v); please scan QR code to log in again", v.Reason.String(), v.OnConnect)
 		s.OnLoggedOut(v.Reason.String())

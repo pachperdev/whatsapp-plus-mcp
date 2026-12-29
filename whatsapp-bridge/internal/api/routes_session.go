@@ -12,6 +12,7 @@ import (
 
 	qrcode "github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/types"
 
 	"whatsapp-client/internal/wa"
 )
@@ -80,7 +81,7 @@ func registerSessionRoutes(mux *http.ServeMux, svc *wa.Service, client *whatsmeo
 		if !decodeJSON(w, r, &req) {
 			return
 		}
-		if err := client.SetStatusMessage(context.Background(), req.Message); err != nil {
+		if err := client.SetStatusMessage(context.Background(), types.SetStatusInput{Text: &req.Message}); err != nil {
 			respondErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
