@@ -173,8 +173,14 @@ def _write_installed_version(bin_path: str, version: str) -> None:
         f.write(version)
 
 
+# Espera por otra ventana que este instalando. Sin bridge no hay alternativa: se cubre el peor
+# caso (descarga + `go build`). Para actualizar se espera menos: mientras, sirve el que hay.
+_INSTALL_WAIT_S = 600.0
+_UPDATE_WAIT_S = 60.0
+
+
 @contextmanager
-def _install_lock(timeout_s: float = 60.0) -> Iterator[None]:
+def _install_lock(timeout_s: float) -> Iterator[None]:
     """Un solo instalador a la vez, entre hilos y entre procesos.
 
     Cada ventana de Claude corre su propio server MCP y todas comparten el bridge. Como en
@@ -183,7 +189,10 @@ def _install_lock(timeout_s: float = 60.0) -> Iterator[None]:
     os.makedirs(os.path.dirname(BRIDGE_BIN_PATH) or ".", exist_ok=True)
     conn = sqlite3.connect(BRIDGE_BIN_PATH + ".lock", timeout=timeout_s, isolation_level=None)
     with closing(conn):
-        conn.execute("BEGIN EXCLUSIVE")
+        try:
+            conn.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError as e:
+            raise TimeoutError(f"otra ventana lo esta instalando ({e})") from e
         yield
 
 
@@ -205,7 +214,7 @@ def ensure_bridge_binary(bin_path: str) -> Tuple[bool, str]:
     1. Ya existe en bin_path -> usarlo.
     2. En modo plugin, la version exacta del plugin (release o fuente incluida).
     3. Descargar el binario precompilado del último GitHub Release (verificado SHA256).
-    4. Fallback: compilar con Go desde BRIDGE_SRC_DIR (el código incluido en el plugin).
+    4. En modo repo, compilar con Go desde BRIDGE_SRC_DIR (en modo plugin ya se intento en 2).
     5. Error accionable con los motivos de ambos intentos.
 
     bin_path vive fuera del directorio del plugin (~/.whatsapp-mcp/bin en modo plugin)
@@ -216,7 +225,7 @@ def ensure_bridge_binary(bin_path: str) -> Tuple[bool, str]:
     if not BRIDGE_VERSION:
         return _install_bridge_binary(bin_path)
     try:
-        with _install_lock():
+        with _install_lock(_INSTALL_WAIT_S):
             # Otra ventana pudo instalarlo mientras se esperaba.
             return (True, "") if os.path.isfile(bin_path) else _install_bridge_binary(bin_path)
     except (OSError, sqlite3.Error) as e:
@@ -235,6 +244,10 @@ def _install_bridge_binary(bin_path: str) -> Tuple[bool, str]:
     if dl_ok:
         logger.info(dl_msg)
         return True, dl_msg
+    if BRIDGE_VERSION:
+        dl_msg = f"{msg}; ultimo release: {dl_msg}"
+        if shutil.which("go"):
+            return False, dl_msg
 
     if not shutil.which("go"):
         return False, (
@@ -298,6 +311,15 @@ def _wait_bridge_down(timeout_s: float) -> bool:
     return False
 
 
+def _wait_bridge_up(timeout_s: float) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if bridge.get_status().get("success"):
+            return True
+        time.sleep(0.2)
+    return False
+
+
 def _kill_stuck_bridge(bin_path: str) -> bool:
     """Termina el bridge que ejecuta exactamente bin_path. True si lo hizo.
 
@@ -310,7 +332,7 @@ def _kill_stuck_bridge(bin_path: str) -> bool:
         return False
     try:
         listing = subprocess.run(
-            ["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=10
+            ["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True, timeout=10
         ).stdout
         rows = (line.strip().partition(" ") for line in listing.splitlines())
         pids = [int(pid) for pid, _, command in rows if command.strip() == bin_path]
@@ -333,7 +355,7 @@ def update_bridge(shutdown_wait_s: float = 8.0) -> Tuple[bool, str]:
     if not BRIDGE_VERSION:
         return True, ""
     try:
-        with _install_lock():
+        with _install_lock(_UPDATE_WAIT_S):
             return _update_bridge_locked(shutdown_wait_s)
     except (OSError, sqlite3.Error) as e:
         return False, f"no se pudo reemplazar el bridge: {e}"
@@ -355,13 +377,17 @@ def _replace_binary(staged: str, bin_path: str, wait_s: float) -> None:
 def _update_bridge_locked(shutdown_wait_s: float) -> Tuple[bool, str]:
     # Todo se consulta con el bloqueo tomado: otra ventana pudo actualizar mientras tanto.
     st = bridge.get_status()
-    running = bool(st.get("success"))
-    running_version = st.get("version", "")
     installed = os.path.isfile(BRIDGE_BIN_PATH)
     binary_old = installed and _is_outdated(_installed_version(BRIDGE_BIN_PATH))
+    # Existe si un intento anterior apago el bridge y no llego a relanzarlo (p. ej. se
+    # cerro la ventana en medio): hay que completarlo aunque ya no este en marcha.
+    restart_marker = BRIDGE_BIN_PATH + ".restart"
     # El proceso en marcha manda: si es "dev" o igual/mas nuevo, el binario no se toca
     # aunque le falte la marca de version.
-    if not _is_outdated(running_version) if running else not binary_old:
+    if st.get("success"):
+        if not _is_outdated(st.get("version", "")):
+            return True, ""
+    elif not binary_old and not os.path.exists(restart_marker):
         return True, ""
 
     needs_binary = binary_old or not installed
@@ -371,38 +397,57 @@ def _update_bridge_locked(shutdown_wait_s: float) -> Tuple[bool, str]:
             ok, msg = _fetch_plugin_bridge(staged)
             if not ok:
                 return False, msg
+            st = bridge.get_status()  # la descarga pudo tardar: alguien pudo arrancarlo
+        running = bool(st.get("success"))
         # Parar antes de reemplazar: Windows no permite pisar un ejecutable en uso.
         if running:
-            bridge.shutdown_bridge()
-            down = _wait_bridge_down(shutdown_wait_s)
-            # Solo con un "false" explicito: ante la duda no se corta una sesion.
-            if not down and bridge.get_status().get("logged_in") is False:
-                down = _kill_stuck_bridge(BRIDGE_BIN_PATH) and _wait_bridge_down(5.0)
-            if not down:
-                return False, (
-                    "hay un bridge anterior en marcha que no responde al apagado; "
-                    "cierra el proceso whatsapp-bridge y reintenta"
-                )
-            if not running_version and st.get("logged_in"):
-                # Hasta v1.1.0 no hay bloqueo del store y el puerto se libera antes de
-                # desconectar: esperar su drenaje para no solapar dos conexiones.
-                time.sleep(_LEGACY_DRAIN_S)
+            with open(restart_marker, "w", encoding="utf-8"):
+                pass
+            stopped, msg = _stop_old_bridge(st, shutdown_wait_s)
+            if not stopped:
+                os.remove(restart_marker)
+                return False, msg
+        relaunch = running or os.path.exists(restart_marker)
+        failure = ""
         if needs_binary:
             try:
                 _replace_binary(staged, BRIDGE_BIN_PATH, shutdown_wait_s)
                 _write_installed_version(BRIDGE_BIN_PATH, BRIDGE_VERSION)
             except OSError as e:
                 # Ya se apago: volver a lanzar el que haya antes que dejarlo caido.
-                if running and os.path.isfile(BRIDGE_BIN_PATH):
-                    relaunched, relaunch_msg = spawn_bridge()
-                    if not relaunched:
-                        e = OSError(f"{e}; tampoco se pudo relanzar: {relaunch_msg}")
-                return False, f"no se pudo reemplazar el bridge: {e}"
+                failure = f"no se pudo reemplazar el bridge: {e}"
     finally:
         if os.path.exists(staged):
             os.remove(staged)
-    logger.info(f"bridge actualizado a {BRIDGE_VERSION}")
-    return spawn_bridge() if running else (True, "bridge actualizado")
+    if not failure:
+        logger.info(f"bridge actualizado a {BRIDGE_VERSION}")
+    if not relaunch or not os.path.isfile(BRIDGE_BIN_PATH):
+        return not failure, failure or "bridge actualizado"
+    launched, msg = spawn_bridge()
+    if not launched:
+        return False, "; ".join(filter(None, [failure, msg]))
+    os.remove(restart_marker)
+    # Con el bloqueo aun tomado: quien espera no debe creer que no hay bridge y lanzar otro.
+    _wait_bridge_up(10.0)
+    return not failure, failure or msg
+
+
+def _stop_old_bridge(st: Dict[str, Any], shutdown_wait_s: float) -> Tuple[bool, str]:
+    bridge.shutdown_bridge()
+    down = _wait_bridge_down(shutdown_wait_s)
+    # Solo con un "false" explicito: ante la duda no se corta una sesion.
+    if not down and bridge.get_status().get("logged_in") is False:
+        down = _kill_stuck_bridge(BRIDGE_BIN_PATH) and _wait_bridge_down(5.0)
+    if not down:
+        return False, (
+            "hay un bridge anterior en marcha que no responde al apagado; "
+            "cierra el proceso whatsapp-bridge y reintenta"
+        )
+    if not st.get("version") and st.get("logged_in"):
+        # Hasta v1.1.0 no hay bloqueo del store y el puerto se libera antes de
+        # desconectar: esperar su drenaje para no solapar dos conexiones.
+        time.sleep(_LEGACY_DRAIN_S)
+    return True, ""
 
 
 def start_background_update() -> None:
@@ -418,6 +463,11 @@ def start_background_update() -> None:
     threading.Thread(target=run, name="bridge-update", daemon=True).start()
 
 
+# Tras un fallo, no repetir la descarga y la espera en cada llamada mientras haya bridge.
+_UPDATE_RETRY_S = 600.0
+_update_retry_at = 0.0
+
+
 def ensure_bridge(timeout_s: float = 20.0) -> Dict[str, Any]:
     """Garantiza un bridge respondiendo en el puerto configurado.
 
@@ -426,11 +476,14 @@ def ensure_bridge(timeout_s: float = 20.0) -> Dict[str, Any]:
     a que la API sirva. Devuelve {"ok", "spawned", "status", "message"}.
     Antes reemplaza un bridge anterior al plugin; si no puede, sigue con el que haya.
     """
-    if BRIDGE_VERSION:
+    global _update_retry_at
+    st = bridge.get_status()
+    if BRIDGE_VERSION and not (st.get("success") and time.monotonic() < _update_retry_at):
         updated, update_msg = update_bridge()
         if not updated:
             logger.warning(f"bridge sin actualizar: {update_msg}")
-    st = bridge.get_status()
+            _update_retry_at = time.monotonic() + _UPDATE_RETRY_S
+        st = bridge.get_status()
     if st.get("success"):
         return {"ok": True, "spawned": False, "status": st}
     ok, msg = spawn_bridge()

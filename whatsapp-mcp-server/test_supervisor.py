@@ -380,7 +380,7 @@ def test_install_lock_excluye_a_otro_proceso(tmp_path, monkeypatch):
         "c.execute('BEGIN EXCLUSIVE')"
     )
     cmd = [sys.executable, "-c", code, str(tmp_path / "whatsapp-bridge.lock")]
-    with supervisor_mod._install_lock():
+    with supervisor_mod._install_lock(1):
         assert subprocess.run(cmd, capture_output=True).returncode != 0
     assert subprocess.run(cmd, capture_output=True).returncode == 0
 
@@ -432,3 +432,39 @@ def test_update_espera_a_que_se_suelte_el_ejecutable(tmp_path, monkeypatch):
     monkeypatch.setattr(supervisor_mod.os, "replace", busy_once)
     assert supervisor_mod.update_bridge() == (True, "bridge spawned")
     assert fake.bin.read_text() == "nuevo"
+
+
+def test_update_completa_un_relanzamiento_interrumpido(tmp_path, monkeypatch):
+    # La ventana se cerro tras apagar el bridge y antes de relanzarlo.
+    fake = FakeBridge(monkeypatch, tmp_path, installed="1.2.0")
+    marker = tmp_path / "whatsapp-bridge.restart"
+    marker.touch()
+    assert supervisor_mod.update_bridge() == (True, "bridge spawned")
+    assert fake.calls == ["spawn"]
+    assert not marker.exists()
+
+
+def test_update_recicla_un_bridge_arrancado_durante_la_descarga(tmp_path, monkeypatch):
+    fake = FakeBridge(monkeypatch, tmp_path, installed="1.1.0")
+    fetch = supervisor_mod._fetch_plugin_bridge
+
+    def fetch_while_started(out_path):
+        fake.running = "1.1.0"
+        return fetch(out_path)
+
+    monkeypatch.setattr(supervisor_mod, "_fetch_plugin_bridge", fetch_while_started)
+    assert supervisor_mod.update_bridge()[0]
+    assert fake.calls == ["fetch", "shutdown", "spawn"]
+
+
+def test_ensure_bridge_no_repite_una_actualizacion_fallida(tmp_path, monkeypatch):
+    fake = FakeBridge(monkeypatch, tmp_path, running="1.1.0", installed="1.1.0", fetch_ok=False)
+    monkeypatch.setattr(supervisor_mod, "_update_retry_at", 0.0)
+    for _ in range(3):
+        result = supervisor_mod.ensure_bridge()
+        assert result["ok"] and not result["spawned"]
+    assert fake.calls == ["fetch"]
+    # Si el bridge ya no esta en marcha hay que volver a intentarlo antes de lanzarlo.
+    fake.running = None
+    supervisor_mod.ensure_bridge()
+    assert fake.calls == ["fetch", "fetch", "spawn"]

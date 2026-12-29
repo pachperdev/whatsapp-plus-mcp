@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/store"
+
 	"whatsapp-client/internal/wa"
 )
 
@@ -237,5 +240,23 @@ func TestShutdown_SinCallbackNoRevienta(t *testing.T) {
 	rec := doReq(t, h, "/api/shutdown", testToken, "{}")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+	}
+}
+
+// El supervisor decide si actualizar el bridge con este campo.
+func TestStatus_PublicaLaVersion(t *testing.T) {
+	svc := wa.NewService(whatsmeow.NewClient(&store.Device{}, nil), nil, nil, t.TempDir(), nil)
+	svc.Version = "1.2.3"
+	h := NewServer(svc, nil, nil, testToken, nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	req.Header.Set("X-Auth-Token", testToken)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["version"] != "1.2.3" || body["success"] != true {
+		t.Errorf("status = %v", body)
 	}
 }
