@@ -17,7 +17,7 @@ import subprocess
 import threading
 import time
 from contextlib import closing, contextmanager
-from typing import Any, Dict, Iterator, Tuple
+from typing import Any, ContextManager, Dict, Iterator, Tuple
 
 import requests
 
@@ -29,6 +29,7 @@ from whatsapp_mcp.config import (
     BRIDGE_VERSION,
     RELEASE_REPO,
     STORE_DIR,
+    WHATSAPP_DB_PATH,
     logger,
 )
 
@@ -180,20 +181,32 @@ _UPDATE_WAIT_S = 60.0
 
 
 @contextmanager
-def _install_lock(timeout_s: float) -> Iterator[None]:
-    """Un solo instalador a la vez, entre hilos y entre procesos.
+def _exclusive_lock(path: str, timeout_s: float) -> Iterator[None]:
+    """Un solo titular a la vez, entre hilos y entre procesos.
 
     Cada ventana de Claude corre su propio server MCP y todas comparten el bridge. Como en
     el bridge, es una transaccion EXCLUSIVE: el sistema la suelta si el proceso muere.
     """
-    os.makedirs(os.path.dirname(BRIDGE_BIN_PATH) or ".", exist_ok=True)
-    conn = sqlite3.connect(BRIDGE_BIN_PATH + ".lock", timeout=timeout_s, isolation_level=None)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    conn = sqlite3.connect(path, timeout=timeout_s, isolation_level=None)
     with closing(conn):
         try:
             conn.execute("BEGIN EXCLUSIVE")
         except sqlite3.OperationalError as e:
-            raise TimeoutError(f"otra ventana lo esta instalando ({e})") from e
+            raise TimeoutError(f"otra ventana lo esta haciendo ({e})") from e
         yield
+
+
+def _install_lock(timeout_s: float) -> ContextManager[None]:
+    """Protege el binario instalado."""
+    return _exclusive_lock(BRIDGE_BIN_PATH + ".lock", timeout_s)
+
+
+def _launch_lock(timeout_s: float) -> ContextManager[None]:
+    """Protege "no hay bridge, lanzo uno y espero a que responda". Se toma ANTES que
+    _install_lock, nunca al reves: lanzar puede requerir instalar. Vive en el store, que
+    siempre es escribible; la carpeta del binario puede no serlo."""
+    return _exclusive_lock(os.path.join(STORE_DIR, "launch.lock"), timeout_s)
 
 
 def _fetch_plugin_bridge(out_path: str) -> Tuple[bool, str]:
@@ -450,17 +463,41 @@ def _stop_old_bridge(st: Dict[str, Any], shutdown_wait_s: float) -> Tuple[bool, 
     return True, ""
 
 
-def start_background_update() -> None:
-    """Actualiza el bridge sin demorar el arranque del server MCP."""
-    if not BRIDGE_VERSION:
-        return
+def _has_linked_account() -> bool:
+    """True si el store guarda una cuenta vinculada."""
+    if not os.path.isfile(WHATSAPP_DB_PATH):
+        return False  # sqlite3.connect crearia el archivo
+    try:
+        # Sin mode=ro: tras un cierre abrupto hay que poder recuperar el journal pendiente.
+        with closing(sqlite3.connect(WHATSAPP_DB_PATH, timeout=5)) as conn:
+            return conn.execute("SELECT 1 FROM whatsmeow_device LIMIT 1").fetchone() is not None
+    except sqlite3.Error as e:
+        logger.warning(f"no se pudo leer la sesion de WhatsApp: {e}")
+        return False
+
+
+def start_bridge_in_background() -> threading.Thread:
+    """Deja el bridge al dia y en marcha sin demorar el arranque del server MCP.
+
+    Cerrar el cliente puede cerrar tambien el bridge: sin esto no se recibirian mensajes
+    hasta el siguiente login. Sin cuenta vinculada no se lanza, porque abriria un QR.
+    """
 
     def run() -> None:
-        ok, msg = update_bridge()
+        if _has_linked_account():
+            with _login_lock:  # un login simultaneo lanzaria un segundo bridge
+                result = ensure_bridge(only_if_linked=True)
+            ok, msg = result["ok"], result.get("message", "")
+        elif BRIDGE_VERSION:
+            ok, msg = update_bridge()
+        else:
+            return
         if not ok:
-            logger.warning(f"bridge sin actualizar: {msg}")
+            logger.warning(f"el bridge no quedo listo al iniciar: {msg}")
 
-    threading.Thread(target=run, name="bridge-update", daemon=True).start()
+    thread = threading.Thread(target=run, name="bridge-start", daemon=True)
+    thread.start()
+    return thread
 
 
 # Tras un fallo, no repetir la descarga y la espera en cada llamada mientras haya bridge.
@@ -468,13 +505,15 @@ _UPDATE_RETRY_S = 600.0
 _update_retry_at = 0.0
 
 
-def ensure_bridge(timeout_s: float = 20.0) -> Dict[str, Any]:
+def ensure_bridge(timeout_s: float = 20.0, only_if_linked: bool = False) -> Dict[str, Any]:
     """Garantiza un bridge respondiendo en el puerto configurado.
 
     Health check primero: si /api/status responde, se ADOPTA ese bridge (la validacion
     previa que evita conexiones duplicadas). Si no responde, lanza el binario y espera
     a que la API sirva. Devuelve {"ok", "spawned", "status", "message"}.
     Antes reemplaza un bridge anterior al plugin; si no puede, sigue con el que haya.
+    Con `only_if_linked` (arranque del server) no lanza nada sin cuenta vinculada ni hace
+    cola si otra ventana ya lo esta lanzando.
     """
     global _update_retry_at
     st = bridge.get_status()
@@ -486,6 +525,24 @@ def ensure_bridge(timeout_s: float = 20.0) -> Dict[str, Any]:
         st = bridge.get_status()
     if st.get("success"):
         return {"ok": True, "spawned": False, "status": st}
+    try:
+        with _launch_lock(0 if only_if_linked else _INSTALL_WAIT_S):
+            return _launch_bridge(timeout_s, only_if_linked)
+    except TimeoutError as e:
+        # Al iniciar basta con que otra ventana lo lance: esperar turno volveria a levantar
+        # un bridge que el usuario apago entretanto.
+        return {"ok": only_if_linked, "spawned": False, "status": {}, "message": str(e)}
+    except (OSError, sqlite3.Error) as e:
+        return {"ok": False, "spawned": False, "status": {}, "message": f"no se pudo lanzar el bridge: {e}"}
+
+
+def _launch_bridge(timeout_s: float, only_if_linked: bool) -> Dict[str, Any]:
+    # Otra ventana pudo lanzarlo, o el usuario cerrar sesion, mientras se esperaba el turno.
+    st = bridge.get_status()
+    if st.get("success"):
+        return {"ok": True, "spawned": False, "status": st}
+    if only_if_linked and not _has_linked_account():
+        return {"ok": True, "spawned": False, "status": {}}
     ok, msg = spawn_bridge()
     if not ok:
         return {"ok": False, "spawned": False, "status": {}, "message": msg}
@@ -501,6 +558,10 @@ def ensure_bridge(timeout_s: float = 20.0) -> Dict[str, Any]:
         "status": {},
         "message": f"bridge spawned pero /api/status no respondio en {timeout_s:.0f}s (ver bridge.log del store)",
     }
+
+
+# Las tools corren en paralelo: dos logins a la vez se reciclarian el bridge mutuamente.
+_login_lock = threading.Lock()
 
 
 def acquire_login_qr(
@@ -521,6 +582,11 @@ def acquire_login_qr(
     respawn). Se expone como parametro para que los tests lo pongan en 0 y no paguen
     la espera real (~2s por reciclaje); el default preserva el comportamiento de prod.
     """
+    with _login_lock:
+        return _acquire_login_qr(max_recycles, qr_wait_s, recycle_wait_s)
+
+
+def _acquire_login_qr(max_recycles: int, qr_wait_s: float, recycle_wait_s: float) -> Dict[str, Any]:
     ensured = ensure_bridge()
     if not ensured["ok"]:
         return {"ok": False, "message": ensured.get("message", "bridge unavailable")}
@@ -542,6 +608,14 @@ def acquire_login_qr(
                     break  # modo QR: pasar a esperar el codigo
             time.sleep(0.5)  # poll agil: cada 500ms ahorra ~2s en la salida del QR
             st = bridge.get_status()
+        else:
+            if st.get("success") and st.get("logged_in") and not st.get("last_connect_failure"):
+                # Sin rechazo de WhatsApp es la red: el bridge reintenta solo y no hay QR.
+                return {
+                    "ok": False,
+                    "message": "la cuenta sigue vinculada, pero el bridge no logra conectar con "
+                    "WhatsApp; revisa la conexion a internet (el bridge reintenta solo)",
+                }
 
         # Fase 2: en modo QR, esperar a que el canal emita el codigo vigente.
         if not recycle:

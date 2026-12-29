@@ -584,10 +584,10 @@ class TestToolTranscribeAudioMessage:
         tools = await mcp.list_tools()
         tool = next((t for t in tools if t.name == "transcribe_audio_message"), None)
         assert tool is not None, "la tool transcribe_audio_message no está registrada"
-        assert tool.annotations.readOnlyHint is False
-        assert tool.annotations.destructiveHint is False
-        assert tool.annotations.idempotentHint is True
-        assert tool.annotations.openWorldHint is True
+        assert tool.annotations.read_only_hint is False
+        assert tool.annotations.destructive_hint is False
+        assert tool.annotations.idempotent_hint is True
+        assert tool.annotations.open_world_hint is True
 
     @pytest.mark.anyio
     async def test_download_falla_error_claro_sin_transcribir(self, monkeypatch):
@@ -602,7 +602,7 @@ class TestToolTranscribeAudioMessage:
             "transcribe_audio_message",
             {"message_id": "MSG1", "chat_jid": "111@s.whatsapp.net"},
         )
-        contents = result[0] if isinstance(result, tuple) else result
+        contents = result.content
         textos = " ".join(c.text for c in contents if isinstance(c, TextContent))
         assert "download" in textos.lower(), f"error de descarga poco claro: {textos}"
         assert llamadas == [], "si la descarga falla no debe intentarse transcribir"
@@ -638,7 +638,7 @@ class TestToolTranscribeAudioMessage:
                 "model": "small",
             },
         )
-        contents = result[0] if isinstance(result, tuple) else result
+        contents = result.content
         textos = " ".join(c.text for c in contents if isinstance(c, TextContent))
         assert capturado == {"path": "/tmp/store/chat/nota.ogg", "language": "es", "model": "small"}
         assert "hola mundo" in textos

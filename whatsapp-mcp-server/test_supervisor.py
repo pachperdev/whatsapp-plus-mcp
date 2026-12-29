@@ -6,10 +6,12 @@ la primera vez (a BRIDGE_BIN_PATH) y dar un error accionable si no hay toolchain
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
 
 import pytest
 
@@ -468,3 +470,114 @@ def test_ensure_bridge_no_repite_una_actualizacion_fallida(tmp_path, monkeypatch
     fake.running = None
     supervisor_mod.ensure_bridge()
     assert fake.calls == ["fetch", "fetch", "spawn"]
+
+
+def _session_db(path, devices):
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("CREATE TABLE whatsmeow_device (jid TEXT)")
+        conn.executemany("INSERT INTO whatsmeow_device VALUES (?)", [("x@s.whatsapp.net",)] * devices)
+
+
+@pytest.mark.parametrize("version", ["", "1.2.0"])
+@pytest.mark.parametrize(
+    "devices, starts",
+    [(1, True), (0, False), (None, False)],
+    ids=["vinculada", "sin_vincular", "sin_store"],
+)
+def test_al_iniciar_solo_arranca_el_bridge_con_una_cuenta_vinculada(
+    tmp_path, monkeypatch, version, devices, starts
+):
+    """Sin cuenta, arrancarlo abriria un emparejamiento por QR que nadie pidio."""
+    db = tmp_path / "whatsapp.db"
+    if devices is not None:
+        _session_db(db, devices)
+    calls = []
+    monkeypatch.setattr(supervisor_mod, "WHATSAPP_DB_PATH", str(db))
+    monkeypatch.setattr(supervisor_mod, "BRIDGE_VERSION", version)
+    monkeypatch.setattr(
+        supervisor_mod, "ensure_bridge",
+        lambda only_if_linked: calls.append("ensure") or {"ok": True},
+    )
+    monkeypatch.setattr(supervisor_mod, "update_bridge", lambda: calls.append("update") or (True, ""))
+    supervisor_mod.start_bridge_in_background().join(5)
+    # ensure_bridge ya actualiza; sin cuenta, el plugin conserva solo la actualizacion.
+    assert calls == (["ensure"] if starts else ["update"] if version else [])
+    assert db.exists() is (devices is not None), "consultar la sesion no debe crear el store"
+
+
+def test_varias_ventanas_lanzan_un_solo_bridge(tmp_path, monkeypatch):
+    """Uno de mas quedaria a la espera del store y ocuparia el lugar del que se apague."""
+    fake = FakeBridge(monkeypatch, tmp_path)
+
+    def slow_spawn():
+        fake.calls.append("spawn")
+        threading.Timer(0.3, lambda: setattr(fake, "running", "1.2.0")).start()
+        return True, "bridge spawned"
+
+    monkeypatch.setattr(supervisor_mod, "spawn_bridge", slow_spawn)
+    results = []
+    threads = [
+        threading.Thread(target=lambda: results.append(supervisor_mod.ensure_bridge()))
+        for _ in range(3)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert fake.calls == ["spawn"]
+    assert [r["ok"] for r in results] == [True] * 3
+
+
+def test_al_iniciar_no_hace_cola_si_otra_ventana_lo_esta_lanzando(tmp_path, monkeypatch):
+    """Quien espera su turno volveria a levantar un bridge que el usuario ya apago."""
+    fake = FakeBridge(monkeypatch, tmp_path, installed="1.2.0")
+    db = tmp_path / "whatsapp.db"
+    _session_db(db, 1)
+    monkeypatch.setattr(supervisor_mod, "WHATSAPP_DB_PATH", str(db))
+    with supervisor_mod._launch_lock(1):
+        thread = supervisor_mod.start_bridge_in_background()
+        thread.join(3)
+        assert not thread.is_alive()
+    assert fake.calls == []
+
+
+def test_no_arranca_si_la_cuenta_se_desvinculo_durante_la_actualizacion(tmp_path, monkeypatch):
+    fake = FakeBridge(monkeypatch, tmp_path, installed="1.2.0")
+    db = tmp_path / "whatsapp.db"
+    _session_db(db, 0)
+    monkeypatch.setattr(supervisor_mod, "WHATSAPP_DB_PATH", str(db))
+    assert supervisor_mod.ensure_bridge(only_if_linked=True)["ok"]
+    assert fake.calls == []
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not hasattr(os, "geteuid") or os.geteuid() == 0,
+                    reason="necesita permisos POSIX sin root")
+def test_lanza_con_el_binario_en_una_carpeta_de_solo_lectura(tmp_path, monkeypatch):
+    fake = FakeBridge(monkeypatch, tmp_path)
+    folder = tmp_path / "solo-lectura"
+    folder.mkdir()
+    binary = folder / "whatsapp-bridge"
+    binary.write_text("bin")
+    monkeypatch.setattr(supervisor_mod, "BRIDGE_VERSION", "")
+    monkeypatch.setattr(supervisor_mod, "BRIDGE_BIN_PATH", str(binary))
+    folder.chmod(0o555)
+    try:
+        assert supervisor_mod.ensure_bridge()["ok"]
+    finally:
+        folder.chmod(0o755)
+    assert fake.calls == ["spawn"]
+
+
+def test_store_dir_mueve_tambien_las_rutas_de_lectura(tmp_path):
+    """El bridge escribe donde dice WHATSAPP_STORE_DIR: el server debe leer ahi."""
+    code = (
+        "from whatsapp_mcp import config as c; "
+        "print(c.STORE_DIR, c.MESSAGES_DB_PATH, c.WHATSAPP_DB_PATH, c.BRIDGE_TOKEN_PATH, sep='\\n')"
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("WHATSAPP_")}
+    out = subprocess.run(
+        [sys.executable, "-c", code], env={**env, "WHATSAPP_STORE_DIR": str(tmp_path)},
+        capture_output=True, text=True, check=True, cwd=os.path.dirname(__file__),
+    ).stdout.split("\n")
+    names = ["messages.db", "whatsapp.db", ".bridge_token"]
+    assert out[:4] == [str(tmp_path), *(str(tmp_path / n) for n in names)]

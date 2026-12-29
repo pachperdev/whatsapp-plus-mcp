@@ -1,5 +1,6 @@
 """Repositorio SQLite: indice de contactos, resolucion de identidad y lecturas de la DB."""
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime
@@ -84,6 +85,8 @@ def _load_contact_index():
 _CONTACT_INDEX = None
 _CONTACT_INDEX_TS = 0.0
 _CONTACT_INDEX_TTL = 300.0  # 5 min
+# Las tools leen en paralelo: con la cache vencida, una recarga y las demas esperan.
+_CONTACT_INDEX_LOCK = threading.Lock()
 
 
 def _refresh_contact_cache(refresh: bool = False):
@@ -93,11 +96,12 @@ def _refresh_contact_cache(refresh: bool = False):
     WhatsApp no aparecia hasta reiniciar. Se recarga si pasa el TTL o si refresh=True.
     """
     global _CONTACT_INDEX, _CONTACT_INDEX_TS
-    now = time.monotonic()
-    if _CONTACT_INDEX is None or refresh or (now - _CONTACT_INDEX_TS) > _CONTACT_INDEX_TTL:
-        _CONTACT_INDEX = _load_contact_index()
-        _CONTACT_INDEX_TS = now
-    return _CONTACT_INDEX
+    with _CONTACT_INDEX_LOCK:
+        now = time.monotonic()
+        if _CONTACT_INDEX is None or refresh or (now - _CONTACT_INDEX_TS) > _CONTACT_INDEX_TTL:
+            _CONTACT_INDEX = _load_contact_index()
+            _CONTACT_INDEX_TS = now
+        return _CONTACT_INDEX
 
 
 def _get_contact_index(refresh: bool = False):

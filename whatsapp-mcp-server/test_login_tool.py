@@ -1,6 +1,6 @@
 """La tool login_with_qr debe serializar el QR como ImageContent (no structured output).
 
-Regresión: con structured output activo, FastMCP intenta serializar el objeto Image a
+Regresión: con structured output activo, MCPServer intenta serializar el objeto Image a
 JSON y explota con "Unable to serialize unknown type ... Image" en el camino MCP real.
 """
 import base64
@@ -37,7 +37,7 @@ async def test_login_with_qr_serializa_imagen_inline(monkeypatch):
         },
     )
     result = await mcp.call_tool("login_with_qr", {"open_preview": False})
-    contents = result[0] if isinstance(result, tuple) else result
+    contents = result.content
     types_found = {type(c) for c in contents}
     assert ImageContent in types_found, f"sin ImageContent: {types_found}"
     assert TextContent in types_found, f"sin TextContent: {types_found}"
@@ -67,7 +67,7 @@ async def test_login_with_qr_sesion_valida_sin_imagen(monkeypatch):
         lambda: {"ok": True, "logged_in": True, "status": {"jid": "573001234567:26@s.whatsapp.net"}},
     )
     result = await mcp.call_tool("login_with_qr", {"open_preview": False})
-    contents = result[0] if isinstance(result, tuple) else result
+    contents = result.content
     assert all(isinstance(c, TextContent) for c in contents)
     assert "Sesión válida existente" in contents[0].text
 

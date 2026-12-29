@@ -51,7 +51,7 @@ async def test_delete_chat_registrada_como_tool_y_envuelve_bridge(monkeypatch):
         lambda chat_jid, delete_media=False: (True, "chat deleted"),
     )
     result = await mcp.call_tool("delete_chat", {"chat_jid": "z@s.whatsapp.net"})
-    contents = result[0] if isinstance(result, tuple) else result
+    contents = result.content
     textos = " ".join(c.text for c in contents if isinstance(c, TextContent))
     assert "chat deleted" in textos
 

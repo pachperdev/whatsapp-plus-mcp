@@ -42,6 +42,9 @@ else:
     _DEFAULT_BRIDGE_BIN = os.path.join(BRIDGE_SRC_DIR, "whatsapp-bridge")
     _DEFAULT_MODELS_DIR = os.path.join(_STORE_DIR, "models")
 
+# Misma env var que entiende el bridge: ambos procesos deben apuntar al mismo store.
+_STORE_DIR = os.environ.get("WHATSAPP_STORE_DIR") or _STORE_DIR
+
 # Config por variables de entorno con defaults segun el modo. Los env vars explicitos
 # siempre ganan (tests, layouts a medida, otros agentes MCP).
 MESSAGES_DB_PATH = os.environ.get("WHATSAPP_MESSAGES_DB", os.path.join(_STORE_DIR, "messages.db"))
@@ -54,9 +57,8 @@ BRIDGE_TOKEN_PATH = os.environ.get(
 )
 
 # --- Modo supervisor (login autogestionado / plug-and-play) ---
-# Directorio del store que se le pasa al bridge lanzado por el supervisor. Respeta la
-# misma env var que entiende el bridge, para que ambos procesos apunten al mismo store.
-STORE_DIR = os.environ.get("WHATSAPP_STORE_DIR", os.path.normpath(_STORE_DIR))
+# Directorio del store que se le pasa al bridge lanzado por el supervisor.
+STORE_DIR = os.path.normpath(_STORE_DIR)
 # Binario del bridge. En modo repo: el compilado junto al repo (`go build -o whatsapp-bridge`).
 # En modo plugin: ~/.whatsapp-mcp/bin/ (sobrevive updates del plugin; el supervisor lo
 # auto-compila desde BRIDGE_SRC_DIR si falta y hay toolchain Go).
@@ -72,9 +74,10 @@ def _plugin_version() -> str:
         return ""
 
 
+PLUGIN_VERSION = _plugin_version()
 # Version del bridge que exige este plugin: el supervisor reemplaza uno anterior. Vacia =
 # el usuario administra su binario (modo repo o WHATSAPP_BRIDGE_BIN explicito).
-BRIDGE_VERSION = _plugin_version() if PLUGIN_MODE and "WHATSAPP_BRIDGE_BIN" not in os.environ else ""
+BRIDGE_VERSION = PLUGIN_VERSION if PLUGIN_MODE and "WHATSAPP_BRIDGE_BIN" not in os.environ else ""
 # Log del bridge cuando lo lanza el supervisor (su stdout deja de ser una terminal).
 BRIDGE_LOG_PATH = os.environ.get("WHATSAPP_BRIDGE_LOG", os.path.join(STORE_DIR, "bridge.log"))
 # Repo GitHub del que se descargan los binarios precompilados del bridge (GitHub

@@ -18,23 +18,33 @@ Forked from [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp).
   the server replaces one older than the plugin (release `v<plugin version>`, or a local build)
   and restarts it with the session preserved. It never downgrades, and leaves running `dev` builds and
   an explicit `WHATSAPP_BRIDGE_BIN` alone. Releases must be tagged with the plugin version.
+- **The server now starts the bridge when it starts**, if an account is already linked. Closing
+  Claude could also stop the bridge, and nothing received messages until the next
+  `login_with_qr`. Without a linked account nothing is launched, so no QR pairing opens unasked.
+  Several windows opening at once launch a single bridge, and a bridge started offline keeps
+  retrying instead of exiting.
+- `WHATSAPP_STORE_DIR` alone now also moves the paths the Python server reads, as documented.
 
 ### Changed
 
 - **whatsmeow updated to 2026-12-22** (from 2026-07-20). Required, not cosmetic: WhatsApp now
   rejects the previous version with `405 Client outdated`, so new logins no longer worked.
-  All other Go and Python dependencies updated too; Go 1.26 is now the minimum. `mcp` stays
-  capped below 2 on purpose (the v2 migration is separate work).
+  All other Go and Python dependencies updated too; Go 1.26 is now the minimum.
 - `block_contact` / `unblock_contact` use whatsmeow's own blocklist API, which now speaks the
   LID format, instead of a hand-built IQ sent through `DangerousInternals`.
 - Bridge supervisor split out of `bridge.py` into `supervisor.py`; `bridge.py` is now only the
   HTTP client. No change to tools or their behaviour.
 - Bridge startup failures now exit with code 1 instead of 0.
 
+- **MCP SDK 2.x** (`mcp` 2.4.1). Same 67 tools and arguments. Tools now run in parallel, so a
+  slow one no longer blocks the rest; those that act on WhatsApp still run in the order requested. Structured results that are objects are no longer nested
+  under a `result` key. The unused `httpx` dependency is gone.
+
 ### Fixed
 
 - **Two bridges could connect with the same session**: with the port taken, the second
-  process logged the error and connected to WhatsApp anyway. It now exits before connecting.
+  process logged the error and connected to WhatsApp anyway. It now exits before connecting,
+  and a per-session lock covers different ports and the hand-over while the first one shuts down.
 - **`/api/shutdown` was ignored during QR login and while connecting**; it, Ctrl+C and SIGTERM
   now stop the process in every phase, even if the network never answers.
 - **History sync dropped text**: media captions were lost, and locations, contacts and

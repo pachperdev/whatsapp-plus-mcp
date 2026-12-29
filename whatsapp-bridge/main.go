@@ -169,6 +169,11 @@ func run() error {
 	}, client.Disconnect)
 }
 
+// Espera entre intentos de conexion inicial; se duplica hasta el maximo.
+var connectRetryMin = 2 * time.Second
+
+const connectRetryMax = 30 * time.Second
+
 // connect abre la conexion a WhatsApp, pasando por la vinculacion QR si no hay sesion.
 func connect(ctx context.Context, client *whatsmeow.Client, svc *wa.Service) error {
 	// El apagado pudo pedirse durante el arranque: no abrir una conexion para cerrarla.
@@ -183,18 +188,22 @@ func connect(ctx context.Context, client *whatsmeow.Client, svc *wa.Service) err
 			return fmt.Errorf("failed to get QR channel: %w", err)
 		}
 	}
-	// El dial y el handshake deben poder cortarse con ctx: con una red que no responde
-	// durarian hasta su propio timeout. No se pasa ctx directo porque seria el contexto
-	// padre del socket, y un apagado lo cerraria antes de drenar las requests en vuelo.
-	connCtx, cancelConn := context.WithCancel(context.Background())
-	detach := context.AfterFunc(ctx, cancelConn)
-	err := client.ConnectContext(connCtx)
-	if !detach() {
-		return ctx.Err()
-	}
-	if err != nil {
-		cancelConn()
-		return fmt.Errorf("failed to connect: %w", err)
+	for wait := connectRetryMin; ; wait = min(wait*2, connectRetryMax) {
+		err := dial(ctx, client)
+		if err == nil {
+			break
+		}
+		// Con cuenta vinculada, un equipo que abre sin red espera a que vuelva: whatsmeow
+		// solo reconecta tras una primera conexion. Vinculando se informa el error.
+		if needsPairing || ctx.Err() != nil {
+			return err
+		}
+		fmt.Printf("bridge: %v; retrying in %s\n", err, wait)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
 	}
 	if needsPairing {
 		if err := app.WaitForPairing(ctx, qrChan, svc, printQR); err != nil {
@@ -216,6 +225,23 @@ func connect(ctx context.Context, client *whatsmeow.Client, svc *wa.Service) err
 			return fmt.Errorf("failed to establish stable connection: %v", reason)
 		}
 		return errors.New("failed to establish stable connection")
+	}
+	return nil
+}
+
+// dial hace un intento de conexion que ctx puede cortar: con una red que no responde, el
+// dial y el handshake durarian hasta su propio timeout. No se pasa ctx directo porque seria
+// el contexto padre del socket, y un apagado lo cerraria antes de drenar las requests.
+func dial(ctx context.Context, client *whatsmeow.Client) error {
+	connCtx, cancelConn := context.WithCancel(context.Background())
+	detach := context.AfterFunc(ctx, cancelConn)
+	err := client.ConnectContext(connCtx)
+	if !detach() {
+		return ctx.Err()
+	}
+	if err != nil {
+		cancelConn()
+		return fmt.Errorf("failed to connect: %w", err)
 	}
 	return nil
 }

@@ -1,26 +1,49 @@
 """Definicion de las tools MCP (@mcp.tool). Wrappers delgados sobre db/ bridge."""
 import base64
+import functools
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
-from mcp.server.fastmcp import FastMCP, Image
+import anyio
+from mcp.server.mcpserver import Image, MCPServer
 from mcp.types import ToolAnnotations
 
 from whatsapp_mcp import bridge, db, supervisor, transcription
+from whatsapp_mcp.config import PLUGIN_VERSION
 from whatsapp_mcp.models import Chat, Contact, MessageContext
 
-# Initialize FastMCP server
-mcp = FastMCP("whatsapp-plus")
+# Initialize MCP server
+mcp = MCPServer("whatsapp-plus", version=PLUGIN_VERSION)
+
+# El SDK ejecuta las tools en paralelo. Un cliente puede pedir varias acciones de una vez
+# (enviar 1, 2, 3; enviar y luego editar) y espera que ocurran en ese orden: las que actúan
+# sobre WhatsApp hacen fila. anyio.Lock atiende por orden de llegada.
+_write_lock = anyio.Lock()
+# Transcribir satura la CPU y mantiene un único modelo en memoria: de a una, en su fila.
+_transcription_lock = anyio.Lock()
+
+
+def _in_order(lock: anyio.Lock) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        async def wrapper(*args: Any, **kwargs: Any) -> Any:
+            async with lock:
+                return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
+
+        return wrapper
+
+    return decorator
+
 
 # Perfiles de anotación MCP reutilizables (hints para el cliente: qué tools solo leen,
 # cuáles modifican, cuáles son destructivas). readOnly=True => el cliente puede no pedir
 # confirmación; destructive=True => acción irreversible/peligrosa, el cliente debería confirmar.
-_READ_LOCAL = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
-_READ_REMOTE = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
-_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
-_WRITE_IDEMPOTENT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
-_DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True)
-_DESTRUCTIVE_NONIDEM = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
+_READ_LOCAL = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+_READ_REMOTE = ToolAnnotations(read_only_hint=True, open_world_hint=True)
+_WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True)
+_WRITE_IDEMPOTENT = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
+_DESTRUCTIVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=True)
+_DESTRUCTIVE_NONIDEM = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True)
 
 @mcp.tool(annotations=_READ_LOCAL)
 def search_contacts(query: str) -> List[Contact]:
@@ -168,6 +191,7 @@ def get_message_context(
     return context
 
 @mcp.tool(annotations=_WRITE)
+@_in_order(_write_lock)
 def send_message(
     recipient: str,
     message: str,
@@ -206,6 +230,7 @@ def send_message(
     }
 
 @mcp.tool(annotations=_WRITE)
+@_in_order(_write_lock)
 def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
     """Send a file such as a picture, raw audio, video or document via WhatsApp to the specified recipient. For group messages use the JID.
     
@@ -224,6 +249,7 @@ def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
     }
 
 @mcp.tool(annotations=_WRITE)
+@_in_order(_write_lock)
 def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
     """Send any audio file as a WhatsApp audio message to the specified recipient. For group messages use the JID. If it errors due to ffmpeg not being installed, use send_file instead.
     
@@ -269,6 +295,7 @@ def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
 # Mismo perfil que download_media: no muta estado de WhatsApp, pero descarga el media
 # a disco vía bridge (escribe archivos localmente) — anotarla readOnly sería mentir.
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_transcription_lock)
 def transcribe_audio_message(
     message_id: str,
     chat_jid: str,
@@ -310,6 +337,7 @@ def list_groups() -> List[Dict[str, Any]]:
     return bridge.list_groups()
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def mark_as_read(chat_jid: str, message_ids: List[str]) -> Dict[str, Any]:
     """Mark one or more messages as read in a chat (works for direct chats).
 
@@ -321,6 +349,7 @@ def mark_as_read(chat_jid: str, message_ids: List[str]) -> Dict[str, Any]:
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def react_to_message(chat_jid: str, message_id: str, emoji: str) -> Dict[str, Any]:
     """React to a message with an emoji (works for direct chats / received messages).
 
@@ -336,6 +365,7 @@ def react_to_message(chat_jid: str, message_id: str, emoji: str) -> Dict[str, An
 # copia recuperable vía API (no es additive-only). Sigue siendo idempotente: reenviar el mismo
 # new_text converge al mismo estado (por eso _DESTRUCTIVE, que es destructive+idempotent).
 @mcp.tool(annotations=_DESTRUCTIVE)
+@_in_order(_write_lock)
 def edit_message(chat_jid: str, message_id: str, new_text: str) -> Dict[str, Any]:
     """Edit one of your own previously sent messages (within WhatsApp's ~20 min window).
 
@@ -348,6 +378,7 @@ def edit_message(chat_jid: str, message_id: str, new_text: str) -> Dict[str, Any
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_DESTRUCTIVE)
+@_in_order(_write_lock)
 def delete_message(chat_jid: str, message_id: str, sender: str = "") -> Dict[str, Any]:
     """Delete a message for everyone (revoke). Leave sender empty for your own message.
 
@@ -360,6 +391,7 @@ def delete_message(chat_jid: str, message_id: str, sender: str = "") -> Dict[str
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def send_typing(chat_jid: str, state: str = "composing", media: str = "") -> Dict[str, Any]:
     """Send a chat presence indicator (shows "typing…" / "recording audio…").
 
@@ -372,6 +404,7 @@ def send_typing(chat_jid: str, state: str = "composing", media: str = "") -> Dic
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_WRITE)
+@_in_order(_write_lock)
 def send_poll(chat_jid: str, question: str, options: List[str], selectable_count: int = 1) -> Dict[str, Any]:
     """Send a poll to a chat or group.
 
@@ -446,6 +479,7 @@ def get_group_invite_link(group_jid: str) -> Dict[str, Any]:
     return bridge.get_group_invite_link(group_jid, reset=False)
 
 @mcp.tool(annotations=_DESTRUCTIVE_NONIDEM)
+@_in_order(_write_lock)
 def reset_group_invite_link(group_jid: str) -> Dict[str, Any]:
     """REVOKE the group's current invite link and generate a NEW one. Requires admin.
 
@@ -459,6 +493,7 @@ def reset_group_invite_link(group_jid: str) -> Dict[str, Any]:
     return bridge.get_group_invite_link(group_jid, reset=True)
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def join_group(code: str) -> Dict[str, Any]:
     """Join a group via its invite link or code.
 
@@ -468,6 +503,7 @@ def join_group(code: str) -> Dict[str, Any]:
     return bridge.join_group(code)
 
 @mcp.tool(annotations=_DESTRUCTIVE)
+@_in_order(_write_lock)
 def leave_group(group_jid: str) -> Dict[str, Any]:
     """Leave a group.
 
@@ -478,6 +514,7 @@ def leave_group(group_jid: str) -> Dict[str, Any]:
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def set_group_name(group_jid: str, name: str) -> Dict[str, Any]:
     """Rename a group (you must be admin; max 25 chars).
 
@@ -489,6 +526,7 @@ def set_group_name(group_jid: str, name: str) -> Dict[str, Any]:
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def set_group_topic(group_jid: str, topic: str) -> Dict[str, Any]:
     """Set a group's topic/description (you must be admin).
 
@@ -500,6 +538,7 @@ def set_group_topic(group_jid: str, topic: str) -> Dict[str, Any]:
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def block_contact(jid: str) -> Dict[str, Any]:
     """Block a contact.
 
@@ -510,6 +549,7 @@ def block_contact(jid: str) -> Dict[str, Any]:
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def unblock_contact(jid: str) -> Dict[str, Any]:
     """Unblock a contact.
 
@@ -520,6 +560,7 @@ def unblock_contact(jid: str) -> Dict[str, Any]:
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def mute_chat(chat_jid: str, mute: bool = True, duration_hours: int = 0) -> Dict[str, Any]:
     """Mute or unmute a chat.
 
@@ -532,6 +573,7 @@ def mute_chat(chat_jid: str, mute: bool = True, duration_hours: int = 0) -> Dict
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def pin_chat(chat_jid: str, pin: bool = True) -> Dict[str, Any]:
     """Pin or unpin a chat to the top of the chat list.
 
@@ -543,6 +585,7 @@ def pin_chat(chat_jid: str, pin: bool = True) -> Dict[str, Any]:
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def archive_chat(chat_jid: str, archive: bool = True) -> Dict[str, Any]:
     """Archive or unarchive a chat.
 
@@ -554,6 +597,7 @@ def archive_chat(chat_jid: str, archive: bool = True) -> Dict[str, Any]:
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_DESTRUCTIVE)
+@_in_order(_write_lock)
 def delete_chat(chat_jid: str, delete_media: bool = False) -> Dict[str, Any]:
     """Delete an entire chat from your chat list (removes it on all your devices).
 
@@ -569,6 +613,7 @@ def delete_chat(chat_jid: str, delete_media: bool = False) -> Dict[str, Any]:
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def mark_chat(chat_jid: str, read: bool = True) -> Dict[str, Any]:
     """Mark an entire chat as read or unread.
 
@@ -580,6 +625,7 @@ def mark_chat(chat_jid: str, read: bool = True) -> Dict[str, Any]:
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def star_message(chat_jid: str, message_id: str, starred: bool = True) -> Dict[str, Any]:
     """Star or unstar a message.
 
@@ -604,6 +650,7 @@ def get_chat_settings(chat_jid: str) -> Dict[str, Any]:
 # pide el lote anterior, asi que llamadas repetidas traen historial progresivamente
 # mas viejo (semantica "load more", con efecto acumulativo por invocacion).
 @mcp.tool(annotations=_WRITE)
+@_in_order(_write_lock)
 def request_more_history(chat_jid: str, count: int = 50) -> Dict[str, Any]:
     """Request older messages for a chat (like "load earlier messages"). BEST-EFFORT.
 
@@ -624,6 +671,7 @@ def request_more_history(chat_jid: str, count: int = 50) -> Dict[str, Any]:
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_WRITE)
+@_in_order(_write_lock)
 def create_group(name: str, participants: List[str]) -> Dict[str, Any]:
     """Create a new WhatsApp group.
 
@@ -635,6 +683,7 @@ def create_group(name: str, participants: List[str]) -> Dict[str, Any]:
     return bridge.create_group(name, participants)
 
 @mcp.tool(annotations=_DESTRUCTIVE_NONIDEM)
+@_in_order(_write_lock)
 def update_group_participants(group_jid: str, participants: List[str], action: str) -> Dict[str, Any]:
     """Add, remove, promote, or demote participants in a group. Requires you to be an admin.
 
@@ -646,6 +695,7 @@ def update_group_participants(group_jid: str, participants: List[str], action: s
     return bridge.update_group_participants(group_jid, participants, action)
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def set_disappearing_messages(chat_jid: str, duration: str = "off") -> Dict[str, Any]:
     """Set the disappearing-messages timer for a chat or group.
 
@@ -669,6 +719,7 @@ def get_status() -> Dict[str, Any]:
     return bridge.get_status()
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def set_status_message(message: str) -> Dict[str, Any]:
     """Set your own WhatsApp status message (the "about" text on your profile).
 
@@ -700,6 +751,7 @@ def get_user_devices(jids: List[str]) -> Dict[str, Any]:
     return bridge.get_user_devices(jids)
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def set_default_disappearing(duration: str = "off") -> Dict[str, Any]:
     """Set the DEFAULT disappearing-messages timer applied to NEW chats you start.
 
@@ -712,6 +764,7 @@ def set_default_disappearing(duration: str = "off") -> Dict[str, Any]:
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def set_group_description(group_jid: str, description: str) -> Dict[str, Any]:
     """Set a group's description/topic text. Requires you to be a group admin.
 
@@ -723,6 +776,7 @@ def set_group_description(group_jid: str, description: str) -> Dict[str, Any]:
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def set_group_announce(group_jid: str, enable: bool = True) -> Dict[str, Any]:
     """Set group announce mode. When enabled, ONLY admins can send messages. Requires admin.
 
@@ -734,6 +788,7 @@ def set_group_announce(group_jid: str, enable: bool = True) -> Dict[str, Any]:
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def set_group_locked(group_jid: str, enable: bool = True) -> Dict[str, Any]:
     """Set group locked mode. When enabled, ONLY admins can edit group info (name/photo/description). Requires admin.
 
@@ -745,6 +800,7 @@ def set_group_locked(group_jid: str, enable: bool = True) -> Dict[str, Any]:
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def set_group_photo(group_jid: str, image_path: str) -> Dict[str, Any]:
     """Set a group's photo from a local image file. Requires admin.
 
@@ -759,6 +815,7 @@ def set_group_photo(group_jid: str, image_path: str) -> Dict[str, Any]:
     return bridge.set_group_photo(group_jid, image_path)
 
 @mcp.tool(annotations=_WRITE)
+@_in_order(_write_lock)
 def vote_poll(chat_jid: str, poll_message_id: str, options: List[str]) -> Dict[str, Any]:
     """Vote in an existing WhatsApp poll.
 
@@ -775,6 +832,7 @@ def vote_poll(chat_jid: str, poll_message_id: str, options: List[str]) -> Dict[s
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def set_group_join_approval(group_jid: str, enable: bool = True) -> Dict[str, Any]:
     """Enable/disable group join-approval mode (new members need admin approval). Requires admin.
 
@@ -795,6 +853,7 @@ def get_group_join_requests(group_jid: str) -> Dict[str, Any]:
     return bridge.get_group_join_requests(group_jid)
 
 @mcp.tool(annotations=_WRITE)
+@_in_order(_write_lock)
 def review_group_join_request(group_jid: str, participants: List[str], action: str) -> Dict[str, Any]:
     """Approve or reject pending join requests for a group. Requires admin.
 
@@ -821,6 +880,7 @@ def get_group_info_from_invite(chat_jid: str, invite_message_id: str) -> Dict[st
     return bridge.get_group_info_from_invite(chat_jid, invite_message_id)
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def join_group_with_invite(chat_jid: str, invite_message_id: str) -> Dict[str, Any]:
     """Join a group using a received group-invite message (not a chat.whatsapp.com link).
 
@@ -837,6 +897,7 @@ def join_group_with_invite(chat_jid: str, invite_message_id: str) -> Dict[str, A
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def set_presence(state: str = "available") -> Dict[str, Any]:
     """Set your own presence. "available" (online) is REQUIRED to receive others' presence updates.
 
@@ -847,6 +908,7 @@ def set_presence(state: str = "available") -> Dict[str, Any]:
     return {"success": success, "message": status_message}
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+@_in_order(_write_lock)
 def subscribe_presence(jid: str) -> Dict[str, Any]:
     """Subscribe to a contact's presence so you start receiving their online/last-seen updates.
 
@@ -871,6 +933,7 @@ def get_presence(jid: str) -> Dict[str, Any]:
     return bridge.get_presence(jid)
 
 @mcp.tool(annotations=_DESTRUCTIVE)
+@_in_order(_write_lock)
 def logout() -> Dict[str, Any]:
     """Log out / unlink this WhatsApp session.
 
@@ -977,7 +1040,7 @@ def _open_image_preview(png_bytes: bytes, foreground: bool = True) -> str:
         return ""
 
 
-# structured_output=False: el retorno mezcla Image y texto; con structured output FastMCP
+# structured_output=False: el retorno mezcla Image y texto; con structured output MCPServer
 # intenta serializar el Image a JSON y falla ("Unable to serialize unknown type ... Image").
 @mcp.tool(annotations=_WRITE_IDEMPOTENT, structured_output=False)
 def login_with_qr(open_preview: bool = True) -> List[Any]:
@@ -1074,10 +1137,11 @@ def login_with_qr(open_preview: bool = True) -> List[Any]:
 
 
 @mcp.tool(annotations=_DESTRUCTIVE)
+@_in_order(_write_lock)
 def shutdown_bridge() -> Dict[str, Any]:
     """Gracefully shut down the WhatsApp bridge process (the session is preserved).
 
-    The next tool that needs the bridge (e.g. login_with_qr) will start it again. Useful
+    login_with_qr, or the next start of this server, will start it again. Useful
     to recycle a misbehaving bridge without touching the WhatsApp session/credentials.
     """
     return bridge.shutdown_bridge()

@@ -23,7 +23,7 @@ Dos procesos cooperando en tu máquina:
 ```
 ┌──────────────────┐   MCP (stdio)   ┌───────────────────┐   REST loopback    ┌────────────────┐
 │ Agente (Claude,  │ ◄─────────────► │ Servidor MCP      │ ◄────────────────► │ Bridge Go      │ ◄──► WhatsApp
-│ Cursor, Gemini…) │                 │ (Python/FastMCP)  │   127.0.0.1:8080   │ (whatsmeow)    │
+│ Cursor, Gemini…) │                 │ (Python/MCP SDK)  │   127.0.0.1:8080   │ (whatsmeow)    │
 └──────────────────┘                 └───────────────────┘   + X-Auth-Token   └────────────────┘
                                         │ lecturas directas                      │ sesión + historial
                                         ▼                                        ▼
@@ -108,6 +108,8 @@ El agente llama a `login_with_qr` y el plugin hace el resto:
 2. Si no existe el binario del bridge, **descarga el precompilado** del último release (verificación SHA256; usa tu token de `gh` para el repo privado) o, como fallback, lo compila con Go.
 3. Si hace falta login, abre el **QR en tu visor de imágenes** (canal principal: instantáneo y auto-refrescado en cada rotación) y también lo muestra en la conversación.
 4. Escaneas desde WhatsApp → **Ajustes → Dispositivos vinculados → Vincular un dispositivo**.
+
+Con la cuenta ya vinculada, el bridge arranca solo al abrir Claude.
 
 La sesión persiste ~20 días; después WhatsApp puede pedir re-vincular (mismo flujo, un escaneo).
 
