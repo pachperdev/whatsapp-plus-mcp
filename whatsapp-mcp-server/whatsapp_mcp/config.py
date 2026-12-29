@@ -1,4 +1,5 @@
 """Configuracion central: logger a stderr, timeouts y paths (DB/bridge/token)."""
+import json
 import logging
 import os.path
 import sys
@@ -60,6 +61,20 @@ STORE_DIR = os.environ.get("WHATSAPP_STORE_DIR", os.path.normpath(_STORE_DIR))
 # En modo plugin: ~/.whatsapp-mcp/bin/ (sobrevive updates del plugin; el supervisor lo
 # auto-compila desde BRIDGE_SRC_DIR si falta y hay toolchain Go).
 BRIDGE_BIN_PATH = os.environ.get("WHATSAPP_BRIDGE_BIN", _DEFAULT_BRIDGE_BIN)
+
+
+def _plugin_version() -> str:
+    """Version del plugin instalado; "" si no se puede leer."""
+    try:
+        with open(os.path.join(_CODE_ROOT, ".claude-plugin", "plugin.json"), encoding="utf-8") as f:
+            return str(json.load(f).get("version", ""))
+    except (OSError, ValueError):
+        return ""
+
+
+# Version del bridge que exige este plugin: el supervisor reemplaza uno anterior. Vacia =
+# el usuario administra su binario (modo repo o WHATSAPP_BRIDGE_BIN explicito).
+BRIDGE_VERSION = _plugin_version() if PLUGIN_MODE and "WHATSAPP_BRIDGE_BIN" not in os.environ else ""
 # Log del bridge cuando lo lanza el supervisor (su stdout deja de ser una terminal).
 BRIDGE_LOG_PATH = os.environ.get("WHATSAPP_BRIDGE_LOG", os.path.join(STORE_DIR, "bridge.log"))
 # Repo GitHub del que se descargan los binarios precompilados del bridge (GitHub

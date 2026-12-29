@@ -24,7 +24,8 @@ builds:
       - goos: windows
         goarch: arm64
     ldflags:
-      - -s -w
+      # main.version: el supervisor la compara con la del plugin para actualizar el bridge.
+      - -s -w -X main.version={{ .Version }}
 
 archives:
   # Binario "pelado" como asset (sin tar/zip): el supervisor lo descarga y ejecuta directo.

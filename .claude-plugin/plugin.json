@@ -1,7 +1,7 @@
 {
   "name": "whatsapp-plus",
   "description": "WhatsApp Plus MCP: 67 tools (messages, groups, media, presence) for your personal WhatsApp, with self-managed QR login — the plugin supervises its own Go bridge.",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "author": {
     "name": "Mauricio Pacheco (pachperdev)"
   },
