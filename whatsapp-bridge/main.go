@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -19,6 +20,7 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 
 	"whatsapp-client/internal/api"
+	"whatsapp-client/internal/app"
 	"whatsapp-client/internal/auth"
 	"whatsapp-client/internal/config"
 	"whatsapp-client/internal/store"
@@ -26,6 +28,15 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "bridge: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// run arma las dependencias y conduce el ciclo de vida completo. Devuelve error (en vez
+// de salir) para que los defer cierren las DBs en todos los caminos.
+func run() error {
 	// Set up logger
 	logger := waLog.Stdout("Client", "INFO", true)
 	logger.Infof("Starting WhatsApp client...")
@@ -34,26 +45,37 @@ func main() {
 	// paths quedan absolutos: el bridge deja de depender del CWD del proceso.
 	cfg, err := config.Load()
 	if err != nil {
-		logger.Errorf("Config invalida: %v", err)
-		return
+		return fmt.Errorf("config invalida: %w", err)
 	}
+
+	// ctx se cancela con SIGINT/SIGTERM o con /api/shutdown, en CUALQUIER fase: tambien
+	// durante el modo QR, donde antes el apagado pedido por el supervisor se ignoraba.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	// Instancia unica: reservar el puerto antes de abrir la sesion o conectar.
+	ln, err := app.Listen(cfg.Addr)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ln.Close() }()
 
 	// Create database connection for storing session data
 	dbLog := waLog.Stdout("Database", "INFO", true)
 
 	// Create directory for database if it doesn't exist
 	if err := os.MkdirAll(cfg.StoreDir, 0755); err != nil {
-		logger.Errorf("Failed to create store directory: %v", err)
-		return
+		return fmt.Errorf("failed to create store directory: %w", err)
 	}
 
 	// ToSlash: el DSN file: usa '/' en todas las plataformas.
 	sessionDBPath := filepath.ToSlash(filepath.Join(cfg.StoreDir, "whatsapp.db"))
 	container, err := sqlstore.New(context.Background(), "sqlite", "file:"+sessionDBPath+"?_pragma=foreign_keys(on)&_pragma=busy_timeout(5000)", dbLog)
 	if err != nil {
-		logger.Errorf("Failed to connect to database: %v", err)
-		return
+		return fmt.Errorf("failed to connect to database: %w", err)
 	}
+
+	defer func() { _ = container.Close() }()
 
 	// Get device store - This contains session information
 	deviceStore, err := container.GetFirstDevice(context.Background())
@@ -63,8 +85,7 @@ func main() {
 			deviceStore = container.NewDevice()
 			logger.Infof("Created new device")
 		} else {
-			logger.Errorf("Failed to get device: %v", err)
-			return
+			return fmt.Errorf("failed to get device: %w", err)
 		}
 	}
 
@@ -72,8 +93,7 @@ func main() {
 	clientLog := waLog.Stdout("Client/Socket", "INFO", true)
 	client := whatsmeow.NewClient(deviceStore, clientLog)
 	if client == nil {
-		logger.Errorf("Failed to create WhatsApp client")
-		return
+		return errors.New("failed to create WhatsApp client")
 	}
 
 	// Enable automatic reconnection
@@ -83,8 +103,7 @@ func main() {
 	// Initialize message store
 	messageStore, err := store.NewMessageStore(cfg.StoreDir)
 	if err != nil {
-		logger.Errorf("Failed to initialize message store: %v", err)
-		return
+		return fmt.Errorf("failed to initialize message store: %w", err)
 	}
 	defer func() { _ = messageStore.Close() }()
 
@@ -99,9 +118,6 @@ func main() {
 	// junto a los handlers que invoca. main solo lo registra.
 	client.AddEventHandler(svc.HandleEvent)
 
-	// Create channel to track connection success
-	connected := make(chan bool, 1)
-
 	// El server HTTP arranca ANTES del pairing: durante el modo QR el supervisor MCP
 	// necesita consultar /api/qr y /api/status (el resto de rutas responde error hasta
 	// que haya sesión). Si el server arrancara después, el QR solo existiría en stdout.
@@ -110,110 +126,41 @@ func main() {
 		fmt.Printf("WARNING: could not set up auth token: %v\n", tokErr)
 	}
 
-	// shutdownRequested permite a /api/shutdown reciclar el proceso por el mismo camino
-	// ordenado que SIGINT/SIGTERM (el supervisor lo usa para renovar sesiones zombie).
-	shutdownRequested := make(chan struct{}, 1)
-	requestShutdown := func() {
-		select {
-		case shutdownRequested <- struct{}{}:
-		default:
-		}
-	}
-	handler := api.NewServer(svc, client, messageStore, token, requestShutdown)
+	// /api/shutdown recicla el proceso por el mismo camino ordenado que SIGINT/SIGTERM
+	// (el supervisor lo usa para renovar sesiones zombie).
+	handler := api.NewServer(svc, client, messageStore, token, stop)
 
 	// Bind SOLO a loopback (config.Load ya valido que cfg.Addr no se exponga a la red)
 	// + timeouts (anti cliente lento/DoS).
-	serverAddr := cfg.Addr
 	srv := &http.Server{
-		Addr:         serverAddr,
 		Handler:      handler,
 		ReadTimeout:  15 * time.Second,
 		WriteTimeout: 60 * time.Second,
 		IdleTimeout:  120 * time.Second,
 	}
-	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
+	fmt.Printf("Starting REST API server on %s...\n", ln.Addr())
 
-	// Run server in a goroutine so it doesn't block. ErrServerClosed es el retorno
-	// NORMAL de un apagado ordenado (srv.Shutdown), no un error: no lo logueamos.
+	// ErrServerClosed es el retorno NORMAL de un apagado ordenado (srv.Shutdown). Si el
+	// server cae por otra causa el bridge queda inalcanzable: se apaga en vez de seguir
+	// conectado sin API.
+	serveErr := make(chan error, 1)
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			fmt.Printf("REST API server error: %v\n", err)
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- fmt.Errorf("REST API server error: %w", err)
+			stop()
 		}
 	}()
 
-	// Connect to WhatsApp
-	if client.Store.ID == nil {
-		// No ID stored, this is a new client, need to pair with phone
-		qrChan, _ := client.GetQRChannel(context.Background())
-		err = client.Connect()
-		if err != nil {
-			logger.Errorf("Failed to connect: %v", err)
-			return
-		}
-
-		// Publicar cada código en el estado (para /api/qr) además de imprimirlo.
-		for evt := range qrChan {
-			if evt.Event == "code" {
-				svc.SetQRCode(evt.Code, evt.Timeout)
-				fmt.Println("\nScan this QR code with your WhatsApp app:")
-				// Code crudo para poder generar un PNG nitido fuera de la terminal (el ASCII
-				// half-block renderiza muy lento en algunos clientes y el QR expira antes).
-				fmt.Printf("QR_RAW>>>%s<<<\n", evt.Code)
-				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
-			} else if evt.Event == "success" {
-				svc.SetQRStatus("success")
-				connected <- true
-				break
-			} else if evt.Event == "timeout" {
-				// Canal QR agotado sin escaneo: dejar el estado visible en /api/qr y salir;
-				// el supervisor recicla el proceso para obtener un canal fresco.
-				svc.SetQRStatus("timeout")
-				logger.Errorf("Timeout waiting for QR code scan")
-				return
-			}
-		}
-
-		// Wait for connection
-		select {
-		case <-connected:
-			fmt.Println("\nSuccessfully connected and authenticated!")
-		case <-time.After(3 * time.Minute):
-			svc.SetQRStatus("timeout")
-			logger.Errorf("Timeout waiting for QR code scan")
-			return
-		}
-	} else {
-		// Already logged in, just connect
-		err = client.Connect()
-		if err != nil {
-			logger.Errorf("Failed to connect: %v", err)
-			return
-		}
-		connected <- true
+	connErr := connect(ctx, client, svc)
+	if connErr == nil {
+		fmt.Println("\n✓ Connected to WhatsApp!")
+		fmt.Println("REST server is running. Press Ctrl+C to disconnect and exit.")
+		<-ctx.Done()
+	} else if errors.Is(connErr, context.Canceled) {
+		connErr = nil // apagado pedido antes de terminar de conectar: no es un fallo
 	}
-
-	// Wait a moment for connection to stabilize
-	time.Sleep(2 * time.Second)
-
-	if !client.IsConnected() {
-		logger.Errorf("Failed to establish stable connection")
-		return
-	}
-
-	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
-
-	// Create a channel to keep the main goroutine alive
-	exitChan := make(chan os.Signal, 1)
-	signal.Notify(exitChan, syscall.SIGINT, syscall.SIGTERM)
-
-	fmt.Println("REST server is running. Press Ctrl+C to disconnect and exit.")
-
-	// Wait for termination signal (SIGINT/SIGTERM) o apagado pedido via /api/shutdown
-	select {
-	case <-exitChan:
-	case <-shutdownRequested:
-		fmt.Println("Shutdown requested via /api/shutdown")
-	}
+	// Restaurar el manejo default: un segundo Ctrl+C corta sin esperar el drenaje.
+	stop()
 
 	fmt.Println("Disconnecting...")
 	// Apagado ordenado del server HTTP: drena las requests en vuelo (con un tope de
@@ -226,4 +173,60 @@ func main() {
 	}
 	// Disconnect client
 	client.Disconnect()
+	select {
+	case err := <-serveErr:
+		return err
+	default:
+		return connErr
+	}
+}
+
+// connect abre la conexion a WhatsApp, pasando por la vinculacion QR si no hay sesion.
+func connect(ctx context.Context, client *whatsmeow.Client, svc *wa.Service) error {
+	needsPairing := client.Store.ID == nil
+	var qrChan <-chan whatsmeow.QRChannelItem
+	if needsPairing {
+		var err error
+		if qrChan, err = client.GetQRChannel(ctx); err != nil {
+			return fmt.Errorf("failed to get QR channel: %w", err)
+		}
+	}
+	// El dial y el handshake deben poder cortarse con ctx: con una red que no responde
+	// durarian hasta su propio timeout. No se pasa ctx directo porque seria el contexto
+	// padre del socket, y un apagado lo cerraria antes de drenar las requests en vuelo.
+	connCtx, cancelConn := context.WithCancel(context.Background())
+	detach := context.AfterFunc(ctx, cancelConn)
+	err := client.ConnectContext(connCtx)
+	if !detach() {
+		return ctx.Err()
+	}
+	if err != nil {
+		cancelConn()
+		return fmt.Errorf("failed to connect: %w", err)
+	}
+	if needsPairing {
+		if err := app.WaitForPairing(ctx, qrChan, svc, printQR); err != nil {
+			return err
+		}
+		fmt.Println("\nSuccessfully connected and authenticated!")
+	}
+
+	// Wait a moment for connection to stabilize
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(2 * time.Second):
+	}
+	if !client.IsConnected() {
+		return errors.New("failed to establish stable connection")
+	}
+	return nil
+}
+
+// printQR muestra el codigo en la terminal. QR_RAW permite generar un PNG nitido fuera de
+// ella (el ASCII half-block renderiza muy lento en algunos clientes y el QR expira antes).
+func printQR(code string) {
+	fmt.Println("\nScan this QR code with your WhatsApp app:")
+	fmt.Printf("QR_RAW>>>%s<<<\n", code)
+	qrterminal.GenerateHalfBlock(code, qrterminal.L, os.Stdout)
 }
