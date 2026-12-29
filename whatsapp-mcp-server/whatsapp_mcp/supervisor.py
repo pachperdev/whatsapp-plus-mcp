@@ -339,6 +339,19 @@ def update_bridge(shutdown_wait_s: float = 8.0) -> Tuple[bool, str]:
         return False, f"no se pudo reemplazar el bridge: {e}"
 
 
+def _replace_binary(staged: str, bin_path: str, wait_s: float) -> None:
+    """os.replace con reintentos: en Windows un proceso que aun esta saliendo retiene su .exe."""
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            os.replace(staged, bin_path)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.2)
+
+
 def _update_bridge_locked(shutdown_wait_s: float) -> Tuple[bool, str]:
     # Todo se consulta con el bloqueo tomado: otra ventana pudo actualizar mientras tanto.
     st = bridge.get_status()
@@ -375,8 +388,16 @@ def _update_bridge_locked(shutdown_wait_s: float) -> Tuple[bool, str]:
                 # desconectar: esperar su drenaje para no solapar dos conexiones.
                 time.sleep(_LEGACY_DRAIN_S)
         if needs_binary:
-            os.replace(staged, BRIDGE_BIN_PATH)
-            _write_installed_version(BRIDGE_BIN_PATH, BRIDGE_VERSION)
+            try:
+                _replace_binary(staged, BRIDGE_BIN_PATH, shutdown_wait_s)
+                _write_installed_version(BRIDGE_BIN_PATH, BRIDGE_VERSION)
+            except OSError as e:
+                # Ya se apago: volver a lanzar el que haya antes que dejarlo caido.
+                if running and os.path.isfile(BRIDGE_BIN_PATH):
+                    relaunched, relaunch_msg = spawn_bridge()
+                    if not relaunched:
+                        e = OSError(f"{e}; tampoco se pudo relanzar: {relaunch_msg}")
+                return False, f"no se pudo reemplazar el bridge: {e}"
     finally:
         if os.path.exists(staged):
             os.remove(staged)

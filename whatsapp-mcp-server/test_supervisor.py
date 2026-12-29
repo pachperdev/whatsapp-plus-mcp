@@ -402,3 +402,33 @@ def test_ultimo_release_anota_su_version_real(tmp_path, monkeypatch):
     assert supervisor_mod._download_release_binary(target)[0]
     assert supervisor_mod._installed_version(target) == "v1.3.0"
     assert not supervisor_mod._is_outdated("v1.3.0")
+
+
+def test_update_si_falla_el_reemplazo_relanza_el_bridge(tmp_path, monkeypatch):
+    fake = FakeBridge(monkeypatch, tmp_path, running="1.1.0", installed="1.1.0")
+
+    def locked(src, dst):
+        raise PermissionError("archivo en uso")
+
+    monkeypatch.setattr(supervisor_mod.os, "replace", locked)
+    ok, msg = supervisor_mod.update_bridge(shutdown_wait_s=0.01)
+    assert not ok and "archivo en uso" in msg
+    assert fake.calls == ["fetch", "shutdown", "spawn"]
+    assert fake.bin.read_text() == "viejo"
+    assert supervisor_mod._installed_version(str(fake.bin)) == "1.1.0"
+    assert list(tmp_path.glob("*.new*")) == []
+
+
+def test_update_espera_a_que_se_suelte_el_ejecutable(tmp_path, monkeypatch):
+    fake = FakeBridge(monkeypatch, tmp_path, running="1.1.0", installed="1.1.0")
+    real, attempts = os.replace, []
+
+    def busy_once(src, dst):
+        attempts.append(dst)
+        if len(attempts) == 1:
+            raise PermissionError("archivo en uso")
+        real(src, dst)
+
+    monkeypatch.setattr(supervisor_mod.os, "replace", busy_once)
+    assert supervisor_mod.update_bridge() == (True, "bridge spawned")
+    assert fake.bin.read_text() == "nuevo"
