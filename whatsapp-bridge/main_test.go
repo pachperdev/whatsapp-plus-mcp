@@ -42,3 +42,13 @@ func TestConnectSeCancelaDuranteElDial(t *testing.T) {
 		t.Fatal("connect ignoro la cancelacion durante el dial")
 	}
 }
+
+// Si el apagado se pidio durante el arranque no debe llegar a abrirse la conexion.
+func TestConnectConApagadoPrevioNoConecta(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// Con client nil, cualquier intento de conectar terminaria en panic.
+	if err := connect(ctx, nil, nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want context.Canceled", err)
+	}
+}

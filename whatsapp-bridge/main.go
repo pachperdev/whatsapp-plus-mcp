@@ -27,6 +27,10 @@ import (
 	"whatsapp-client/internal/wa"
 )
 
+// storeLockWait supera el drenaje del apagado: en un reciclaje el proceso anterior suelta
+// la sesion recien al terminar de desconectarse.
+const storeLockWait = 10 * time.Second
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "bridge: %v\n", err)
@@ -53,7 +57,21 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Instancia unica: reservar el puerto antes de abrir la sesion o conectar.
+	// Create directory for database if it doesn't exist
+	if err := os.MkdirAll(cfg.StoreDir, 0755); err != nil {
+		return fmt.Errorf("failed to create store directory: %w", err)
+	}
+
+	// Instancia unica: tomar la sesion y el puerto antes de abrir las DBs o conectar. El
+	// defer del bloqueo va primero para soltarlo al final, con WhatsApp ya desconectado.
+	releaseStore, err := app.LockStore(ctx, cfg.StoreDir, storeLockWait)
+	if errors.Is(err, context.Canceled) {
+		return nil // apagado pedido mientras esperaba al proceso anterior: no es un fallo
+	}
+	if err != nil {
+		return err
+	}
+	defer releaseStore()
 	ln, err := app.Listen(cfg.Addr)
 	if err != nil {
 		return err
@@ -62,11 +80,6 @@ func run() error {
 
 	// Create database connection for storing session data
 	dbLog := waLog.Stdout("Database", "INFO", true)
-
-	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll(cfg.StoreDir, 0755); err != nil {
-		return fmt.Errorf("failed to create store directory: %w", err)
-	}
 
 	// ToSlash: el DSN file: usa '/' en todas las plataformas.
 	sessionDBPath := filepath.ToSlash(filepath.Join(cfg.StoreDir, "whatsapp.db"))
@@ -140,49 +153,22 @@ func run() error {
 	}
 	fmt.Printf("Starting REST API server on %s...\n", ln.Addr())
 
-	// ErrServerClosed es el retorno NORMAL de un apagado ordenado (srv.Shutdown). Si el
-	// server cae por otra causa el bridge queda inalcanzable: se apaga en vez de seguir
-	// conectado sin API.
-	serveErr := make(chan error, 1)
-	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			serveErr <- fmt.Errorf("REST API server error: %w", err)
-			stop()
+	return app.Serve(ctx, stop, srv, ln, func(ctx context.Context) error {
+		if err := connect(ctx, client, svc); err != nil {
+			return err
 		}
-	}()
-
-	connErr := connect(ctx, client, svc)
-	if connErr == nil {
 		fmt.Println("\n✓ Connected to WhatsApp!")
 		fmt.Println("REST server is running. Press Ctrl+C to disconnect and exit.")
-		<-ctx.Done()
-	} else if errors.Is(connErr, context.Canceled) {
-		connErr = nil // apagado pedido antes de terminar de conectar: no es un fallo
-	}
-	// Restaurar el manejo default: un segundo Ctrl+C corta sin esperar el drenaje.
-	stop()
-
-	fmt.Println("Disconnecting...")
-	// Apagado ordenado del server HTTP: drena las requests en vuelo (con un tope de
-	// 5s) ANTES de desconectar el cliente, para que ninguna toque una DB/cliente
-	// cerrándose. El defer messageStore.Close() corre al final del main.
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		fmt.Printf("REST server shutdown error: %v\n", err)
-	}
-	// Disconnect client
-	client.Disconnect()
-	select {
-	case err := <-serveErr:
-		return err
-	default:
-		return connErr
-	}
+		return nil
+	}, client.Disconnect)
 }
 
 // connect abre la conexion a WhatsApp, pasando por la vinculacion QR si no hay sesion.
 func connect(ctx context.Context, client *whatsmeow.Client, svc *wa.Service) error {
+	// El apagado pudo pedirse durante el arranque: no abrir una conexion para cerrarla.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	needsPairing := client.Store.ID == nil
 	var qrChan <-chan whatsmeow.QRChannelItem
 	if needsPairing {
@@ -218,6 +204,11 @@ func connect(ctx context.Context, client *whatsmeow.Client, svc *wa.Service) err
 	case <-time.After(2 * time.Second):
 	}
 	if !client.IsConnected() {
+		// Sin sesion estable el proceso sale y /api/status desaparece: dejar el motivo en
+		// el log (p. ej. "client outdated").
+		if reason, ok := svc.StatusSnapshot()["last_connect_failure"]; ok {
+			return fmt.Errorf("failed to establish stable connection: %v", reason)
+		}
 		return errors.New("failed to establish stable connection")
 	}
 	return nil
