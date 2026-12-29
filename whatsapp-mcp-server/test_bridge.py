@@ -275,6 +275,18 @@ class TestAcquireLoginQr:
         assert res["qr"]["png_base64"] == "cDE=", "debio entregar el QR del bridge nuevo"
         assert apagados == [1], "el zombie debio reciclarse exactamente una vez"
 
+    def test_vinculada_sin_conexion_avisa_sin_reciclar(self, monkeypatch):
+        """Sin internet el bridge ya reintenta solo: reciclarlo no ayuda y no hay QR."""
+        st = {"success": True, "logged_in": True, "connected": False, "needs_qr": False}
+        monkeypatch.setattr(supervisor_mod, "ensure_bridge", lambda: {"ok": True, "status": st})
+        monkeypatch.setattr(bridge_mod, "get_status", lambda: st)
+        tocados = []
+        monkeypatch.setattr(bridge_mod, "get_qr", lambda: tocados.append("get_qr") or {})
+        monkeypatch.setattr(bridge_mod, "shutdown_bridge", lambda: tocados.append("shutdown") or {})
+        res = supervisor_mod.acquire_login_qr(max_recycles=1, qr_wait_s=0.2, recycle_wait_s=0)
+        assert res["ok"] is False and "internet" in res["message"], res
+        assert tocados == []
+
     def test_modo_qr_espera_active_y_devuelve_png(self, monkeypatch):
         """Bridge sin sesion (!logged_in): se espera el estado 'active' del canal QR
         y se devuelve el codigo + png para el visor."""

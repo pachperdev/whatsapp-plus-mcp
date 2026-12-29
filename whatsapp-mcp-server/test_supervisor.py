@@ -528,18 +528,44 @@ def test_varias_ventanas_lanzan_un_solo_bridge(tmp_path, monkeypatch):
     assert [r["ok"] for r in results] == [True] * 3
 
 
-def test_no_arranca_si_la_cuenta_se_desvincula_mientras_espera_su_turno(tmp_path, monkeypatch):
+def test_al_iniciar_no_hace_cola_si_otra_ventana_lo_esta_lanzando(tmp_path, monkeypatch):
+    """Quien espera su turno volveria a levantar un bridge que el usuario ya apago."""
     fake = FakeBridge(monkeypatch, tmp_path, installed="1.2.0")
     db = tmp_path / "whatsapp.db"
     _session_db(db, 1)
     monkeypatch.setattr(supervisor_mod, "WHATSAPP_DB_PATH", str(db))
     with supervisor_mod._launch_lock(1):
         thread = supervisor_mod.start_bridge_in_background()
-        time.sleep(0.3)
-        with closing(sqlite3.connect(db)) as conn, conn:
-            conn.execute("DELETE FROM whatsmeow_device")
-    thread.join(10)
+        thread.join(3)
+        assert not thread.is_alive()
     assert fake.calls == []
+
+
+def test_no_arranca_si_la_cuenta_se_desvinculo_durante_la_actualizacion(tmp_path, monkeypatch):
+    fake = FakeBridge(monkeypatch, tmp_path, installed="1.2.0")
+    db = tmp_path / "whatsapp.db"
+    _session_db(db, 0)
+    monkeypatch.setattr(supervisor_mod, "WHATSAPP_DB_PATH", str(db))
+    assert supervisor_mod.ensure_bridge(only_if_linked=True)["ok"]
+    assert fake.calls == []
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not hasattr(os, "geteuid") or os.geteuid() == 0,
+                    reason="necesita permisos POSIX sin root")
+def test_lanza_con_el_binario_en_una_carpeta_de_solo_lectura(tmp_path, monkeypatch):
+    fake = FakeBridge(monkeypatch, tmp_path)
+    folder = tmp_path / "solo-lectura"
+    folder.mkdir()
+    binary = folder / "whatsapp-bridge"
+    binary.write_text("bin")
+    monkeypatch.setattr(supervisor_mod, "BRIDGE_VERSION", "")
+    monkeypatch.setattr(supervisor_mod, "BRIDGE_BIN_PATH", str(binary))
+    folder.chmod(0o555)
+    try:
+        assert supervisor_mod.ensure_bridge()["ok"]
+    finally:
+        folder.chmod(0o755)
+    assert fake.calls == ["spawn"]
 
 
 def test_store_dir_mueve_tambien_las_rutas_de_lectura(tmp_path):

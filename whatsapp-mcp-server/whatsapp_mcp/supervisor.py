@@ -204,8 +204,9 @@ def _install_lock(timeout_s: float) -> ContextManager[None]:
 
 def _launch_lock(timeout_s: float) -> ContextManager[None]:
     """Protege "no hay bridge, lanzo uno y espero a que responda". Se toma ANTES que
-    _install_lock, nunca al reves: lanzar puede requerir instalar."""
-    return _exclusive_lock(BRIDGE_BIN_PATH + ".launch.lock", timeout_s)
+    _install_lock, nunca al reves: lanzar puede requerir instalar. Vive en el store, que
+    siempre es escribible; la carpeta del binario puede no serlo."""
+    return _exclusive_lock(os.path.join(STORE_DIR, "launch.lock"), timeout_s)
 
 
 def _fetch_plugin_bridge(out_path: str) -> Tuple[bool, str]:
@@ -511,7 +512,8 @@ def ensure_bridge(timeout_s: float = 20.0, only_if_linked: bool = False) -> Dict
     previa que evita conexiones duplicadas). Si no responde, lanza el binario y espera
     a que la API sirva. Devuelve {"ok", "spawned", "status", "message"}.
     Antes reemplaza un bridge anterior al plugin; si no puede, sigue con el que haya.
-    Con `only_if_linked` no lanza nada si la cuenta dejo de estar vinculada.
+    Con `only_if_linked` (arranque del server) no lanza nada sin cuenta vinculada ni hace
+    cola si otra ventana ya lo esta lanzando.
     """
     global _update_retry_at
     st = bridge.get_status()
@@ -524,8 +526,12 @@ def ensure_bridge(timeout_s: float = 20.0, only_if_linked: bool = False) -> Dict
     if st.get("success"):
         return {"ok": True, "spawned": False, "status": st}
     try:
-        with _launch_lock(_INSTALL_WAIT_S):
+        with _launch_lock(0 if only_if_linked else _INSTALL_WAIT_S):
             return _launch_bridge(timeout_s, only_if_linked)
+    except TimeoutError as e:
+        # Al iniciar basta con que otra ventana lo lance: esperar turno volveria a levantar
+        # un bridge que el usuario apago entretanto.
+        return {"ok": only_if_linked, "spawned": False, "status": {}, "message": str(e)}
     except (OSError, sqlite3.Error) as e:
         return {"ok": False, "spawned": False, "status": {}, "message": f"no se pudo lanzar el bridge: {e}"}
 
@@ -602,6 +608,14 @@ def _acquire_login_qr(max_recycles: int, qr_wait_s: float, recycle_wait_s: float
                     break  # modo QR: pasar a esperar el codigo
             time.sleep(0.5)  # poll agil: cada 500ms ahorra ~2s en la salida del QR
             st = bridge.get_status()
+        else:
+            if st.get("success") and st.get("logged_in") and not st.get("last_connect_failure"):
+                # Sin rechazo de WhatsApp es la red: el bridge reintenta solo y no hay QR.
+                return {
+                    "ok": False,
+                    "message": "la cuenta sigue vinculada, pero el bridge no logra conectar con "
+                    "WhatsApp; revisa la conexion a internet (el bridge reintenta solo)",
+                }
 
         # Fase 2: en modo QR, esperar a que el canal emita el codigo vigente.
         if not recycle:
