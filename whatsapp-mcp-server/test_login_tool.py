@@ -8,7 +8,7 @@ import base64
 import pytest
 from mcp.types import ImageContent, TextContent
 
-import whatsapp_mcp.bridge as bridge_mod
+import whatsapp_mcp.supervisor as supervisor_mod
 from whatsapp_mcp.tools import mcp
 
 # PNG válido de 1x1 (transparente)
@@ -23,7 +23,7 @@ _PNG_1PX = base64.b64encode(
 @pytest.mark.anyio
 async def test_login_with_qr_serializa_imagen_inline(monkeypatch):
     monkeypatch.setattr(
-        bridge_mod,
+        supervisor_mod,
         "acquire_login_qr",
         lambda: {
             "ok": True,
@@ -62,7 +62,7 @@ async def test_login_with_qr_serializa_imagen_inline(monkeypatch):
 @pytest.mark.anyio
 async def test_login_with_qr_sesion_valida_sin_imagen(monkeypatch):
     monkeypatch.setattr(
-        bridge_mod,
+        supervisor_mod,
         "acquire_login_qr",
         lambda: {"ok": True, "logged_in": True, "status": {"jid": "573001234567:26@s.whatsapp.net"}},
     )

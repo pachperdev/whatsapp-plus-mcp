@@ -4,7 +4,7 @@
 Ningun test abre sockets, procesos ni toca el store real: _SESSION.post/get,
 requests.get y los colaboradores del supervisor se monkeypatchean sobre el modulo.
 Las duraciones se controlan con qr_wait_s/timeout_s chicos porque acquire_login_qr y
-ensure_bridge hacen `import time as _time` local (no se parchea time).
+ensure_bridge usan el reloj real (no se parchea time).
 """
 
 import hashlib
@@ -15,6 +15,7 @@ import pytest
 import requests
 
 import whatsapp_mcp.bridge as bridge_mod
+import whatsapp_mcp.supervisor as supervisor_mod
 
 
 class _RespuestaFalsa:
@@ -182,11 +183,11 @@ class TestEnsureBridge:
         """Invariante anti-duplicacion: dos bridges = dos conexiones WhatsApp = riesgo
         de ban. Si /api/status responde, se adopta ese bridge y spawn_bridge NO corre."""
         spawns = []
-        monkeypatch.setattr(bridge_mod, "spawn_bridge", lambda: spawns.append(1) or (True, ""))
+        monkeypatch.setattr(supervisor_mod, "spawn_bridge", lambda: spawns.append(1) or (True, ""))
         monkeypatch.setattr(
             bridge_mod, "get_status", lambda: {"success": True, "connected": True}
         )
-        res = bridge_mod.ensure_bridge(timeout_s=0.5)
+        res = supervisor_mod.ensure_bridge(timeout_s=0.5)
         assert res["ok"] is True and res["spawned"] is False, res
         assert not spawns, "spawn_bridge no debe llamarse con un bridge sano corriendo"
 
@@ -195,8 +196,8 @@ class TestEnsureBridge:
         estados = iter([{"success": False}, {"success": True}, {"success": True}])
         monkeypatch.setattr(bridge_mod, "get_status", lambda: next(estados))
         spawns = []
-        monkeypatch.setattr(bridge_mod, "spawn_bridge", lambda: spawns.append(1) or (True, ""))
-        res = bridge_mod.ensure_bridge(timeout_s=5.0)
+        monkeypatch.setattr(supervisor_mod, "spawn_bridge", lambda: spawns.append(1) or (True, ""))
+        res = supervisor_mod.ensure_bridge(timeout_s=5.0)
         assert res["ok"] is True and res["spawned"] is True, res
         assert spawns == [1], "debio spawnear exactamente una vez"
 
@@ -204,8 +205,8 @@ class TestEnsureBridge:
         """Si el binario arranca pero la API nunca responde, el mensaje debe apuntar
         al bridge.log (unico lugar con la causa real: puerto tomado, store roto...)."""
         monkeypatch.setattr(bridge_mod, "get_status", lambda: {"success": False})
-        monkeypatch.setattr(bridge_mod, "spawn_bridge", lambda: (True, "bridge spawned"))
-        res = bridge_mod.ensure_bridge(timeout_s=0.6)
+        monkeypatch.setattr(supervisor_mod, "spawn_bridge", lambda: (True, "bridge spawned"))
+        res = supervisor_mod.ensure_bridge(timeout_s=0.6)
         assert res["ok"] is False and res["spawned"] is True, res
         assert "no respondio" in res["message"], f"mensaje no accionable: {res['message']}"
         assert "bridge.log" in res["message"], "debe apuntar al log del bridge"
@@ -215,9 +216,9 @@ class TestEnsureBridge:
         tal cual (es el error accionable de ensure_bridge_binary)."""
         monkeypatch.setattr(bridge_mod, "get_status", lambda: {"success": False})
         monkeypatch.setattr(
-            bridge_mod, "spawn_bridge", lambda: (False, "sin binario del bridge")
+            supervisor_mod, "spawn_bridge", lambda: (False, "sin binario del bridge")
         )
-        res = bridge_mod.ensure_bridge(timeout_s=0.5)
+        res = supervisor_mod.ensure_bridge(timeout_s=0.5)
         assert res["ok"] is False and res["spawned"] is False, res
         assert res["message"] == "sin binario del bridge"
 
@@ -230,7 +231,7 @@ class TestAcquireLoginQr:
         """logged_in && connected: exito inmediato SIN tocar /api/qr ni reciclar
         (generar un QR con sesion valida desvincularia al usuario)."""
         monkeypatch.setattr(
-            bridge_mod, "ensure_bridge",
+            supervisor_mod, "ensure_bridge",
             lambda: {
                 "ok": True, "spawned": False,
                 "status": {"success": True, "logged_in": True, "connected": True},
@@ -245,7 +246,7 @@ class TestAcquireLoginQr:
             bridge_mod, "get_status",
             lambda: {"success": True, "logged_in": True, "connected": True},
         )
-        res = bridge_mod.acquire_login_qr(max_recycles=0, qr_wait_s=0.2)
+        res = supervisor_mod.acquire_login_qr(max_recycles=0, qr_wait_s=0.2)
         assert res["ok"] is True and res["logged_in"] is True, res
         assert tocados == [], f"sesion valida: no debe generar QR ni reciclar: {tocados}"
 
@@ -259,7 +260,7 @@ class TestAcquireLoginQr:
             {"ok": True, "spawned": True,
              "status": {"success": True, "logged_in": False}},
         ])
-        monkeypatch.setattr(bridge_mod, "ensure_bridge", lambda: next(estados))
+        monkeypatch.setattr(supervisor_mod, "ensure_bridge", lambda: next(estados))
         monkeypatch.setattr(bridge_mod, "get_status", lambda: {"success": False})
         apagados = []
         monkeypatch.setattr(
@@ -269,7 +270,7 @@ class TestAcquireLoginQr:
             bridge_mod, "get_qr",
             lambda: {"qr_status": "active", "code": "c1", "png_base64": "cDE="},
         )
-        res = bridge_mod.acquire_login_qr(max_recycles=1, qr_wait_s=0.2, recycle_wait_s=0)
+        res = supervisor_mod.acquire_login_qr(max_recycles=1, qr_wait_s=0.2, recycle_wait_s=0)
         assert res["ok"] is True and res["logged_in"] is False, res
         assert res["qr"]["png_base64"] == "cDE=", "debio entregar el QR del bridge nuevo"
         assert apagados == [1], "el zombie debio reciclarse exactamente una vez"
@@ -278,7 +279,7 @@ class TestAcquireLoginQr:
         """Bridge sin sesion (!logged_in): se espera el estado 'active' del canal QR
         y se devuelve el codigo + png para el visor."""
         monkeypatch.setattr(
-            bridge_mod, "ensure_bridge",
+            supervisor_mod, "ensure_bridge",
             lambda: {
                 "ok": True, "spawned": True,
                 "status": {"success": True, "logged_in": False},
@@ -290,7 +291,7 @@ class TestAcquireLoginQr:
             bridge_mod, "get_qr",
             lambda: {"qr_status": "active", "code": "c1", "png_base64": "cDE="},
         )
-        res = bridge_mod.acquire_login_qr(max_recycles=0, qr_wait_s=0.2)
+        res = supervisor_mod.acquire_login_qr(max_recycles=0, qr_wait_s=0.2)
         assert res["ok"] is True and res["logged_in"] is False, res
         assert res["qr"]["code"] == "c1" and res["qr"]["png_base64"] == "cDE=", res
 
@@ -298,7 +299,7 @@ class TestAcquireLoginQr:
         """Canal QR agotado ('timeout'): se recicla el bridge para abrir un canal
         fresco y se entrega el QR del segundo intento."""
         monkeypatch.setattr(
-            bridge_mod, "ensure_bridge",
+            supervisor_mod, "ensure_bridge",
             lambda: {
                 "ok": True, "spawned": True,
                 "status": {"success": True, "logged_in": False},
@@ -314,7 +315,7 @@ class TestAcquireLoginQr:
             bridge_mod, "get_qr",
             lambda: next(qrs, {"qr_status": "active", "code": "c2", "png_base64": "cDI="}),
         )
-        res = bridge_mod.acquire_login_qr(max_recycles=1, qr_wait_s=0.2, recycle_wait_s=0)
+        res = supervisor_mod.acquire_login_qr(max_recycles=1, qr_wait_s=0.2, recycle_wait_s=0)
         assert res["ok"] is True and res["qr"]["code"] == "c2", res
         assert apagados == [1], "el canal agotado debio forzar exactamente un reciclaje"
 
@@ -322,7 +323,7 @@ class TestAcquireLoginQr:
         """Si tras agotar el presupuesto de reciclajes sigue sin haber QR, el
         resultado es ok=False con mensaje accionable (nunca un loop infinito)."""
         monkeypatch.setattr(
-            bridge_mod, "ensure_bridge",
+            supervisor_mod, "ensure_bridge",
             lambda: {
                 "ok": True, "spawned": True,
                 "status": {"success": True, "logged_in": False},
@@ -334,7 +335,7 @@ class TestAcquireLoginQr:
             bridge_mod, "shutdown_bridge", lambda: apagados.append(1) or {"success": True}
         )
         monkeypatch.setattr(bridge_mod, "get_qr", lambda: {"qr_status": "timeout"})
-        res = bridge_mod.acquire_login_qr(max_recycles=0, qr_wait_s=0.2, recycle_wait_s=0)
+        res = supervisor_mod.acquire_login_qr(max_recycles=0, qr_wait_s=0.2, recycle_wait_s=0)
         assert res["ok"] is False, res
         assert "QR" in res["message"], f"mensaje no accionable: {res['message']}"
         assert apagados == [1], "max_recycles=0 permite exactamente un reciclaje final"
@@ -343,10 +344,10 @@ class TestAcquireLoginQr:
         """Si ensure_bridge no consigue un bridge, acquire falla de inmediato con el
         motivo original (sin esperar QRs que jamas llegaran)."""
         monkeypatch.setattr(
-            bridge_mod, "ensure_bridge", lambda: {"ok": False, "message": "sin binario"}
+            supervisor_mod, "ensure_bridge", lambda: {"ok": False, "message": "sin binario"}
         )
         monkeypatch.setattr(bridge_mod, "get_status", lambda: {"success": False})
-        res = bridge_mod.acquire_login_qr(max_recycles=0, qr_wait_s=0.2)
+        res = supervisor_mod.acquire_login_qr(max_recycles=0, qr_wait_s=0.2)
         assert res["ok"] is False and res["message"] == "sin binario", res
 
 
@@ -356,7 +357,7 @@ class TestDownloadReleaseBinary:
 
     def _montar_red(self, monkeypatch, checksums_txt, binario):
         """Simula la API de GitHub Releases completa (release + checksums + asset)."""
-        asset = bridge_mod._platform_asset_name()
+        asset = supervisor_mod._platform_asset_name()
         respuestas = {
             "https://api.fake/sums": _RespuestaFalsa(200, text=checksums_txt),
             "https://api.fake/bin": _RespuestaFalsa(200, content=binario),
@@ -372,8 +373,8 @@ class TestDownloadReleaseBinary:
                 return respuestas[url]
             raise AssertionError(f"URL inesperada: {url}")
 
-        monkeypatch.setattr(bridge_mod, "_gh_token", lambda: "")  # sin subprocess `gh`
-        monkeypatch.setattr(bridge_mod.requests, "get", fake_get)
+        monkeypatch.setattr(supervisor_mod, "_gh_token", lambda: "")  # sin subprocess `gh`
+        monkeypatch.setattr(supervisor_mod.requests, "get", fake_get)
         return asset
 
     def test_checksum_no_coincide_descarta_la_descarga(self, tmp_path, monkeypatch):
@@ -382,10 +383,10 @@ class TestDownloadReleaseBinary:
         destino = str(tmp_path / "bin" / "whatsapp-bridge")
         asset = self._montar_red(
             monkeypatch,
-            checksums_txt=f"{'0' * 64}  {bridge_mod._platform_asset_name()}\n",
+            checksums_txt=f"{'0' * 64}  {supervisor_mod._platform_asset_name()}\n",
             binario=b"payload-que-no-matchea",
         )
-        ok, msg = bridge_mod._download_release_binary(destino)
+        ok, msg = supervisor_mod._download_release_binary(destino)
         assert not ok, "checksum invalido debio abortar la instalacion"
         assert "checksum" in msg.lower() and asset in msg, f"motivo poco claro: {msg}"
         assert not os.path.exists(destino), "no debe instalar un binario sin verificar"
@@ -398,7 +399,7 @@ class TestDownloadReleaseBinary:
         digest = hashlib.sha256(binario).hexdigest()
         asset = self._montar_red(
             monkeypatch,
-            checksums_txt=f"{digest}  {bridge_mod._platform_asset_name()}\n",
+            checksums_txt=f"{digest}  {supervisor_mod._platform_asset_name()}\n",
             binario=binario,
         )
         destino = str(tmp_path / "bin" / "whatsapp-bridge")
@@ -409,8 +410,8 @@ class TestDownloadReleaseBinary:
             reemplazos.append((src, dst))
             return real_replace(src, dst)
 
-        monkeypatch.setattr(bridge_mod.os, "replace", espia_replace)
-        ok, msg = bridge_mod._download_release_binary(destino)
+        monkeypatch.setattr(supervisor_mod.os, "replace", espia_replace)
+        ok, msg = supervisor_mod._download_release_binary(destino)
         assert ok, f"la descarga verificada debio instalarse: {msg}"
         assert asset in msg and "SHA256" in msg, f"mensaje sin trazabilidad: {msg}"
         assert reemplazos == [(destino + ".tmp", destino)], (
@@ -424,27 +425,27 @@ class TestDownloadReleaseBinary:
     def test_release_http_error_no_instala(self, tmp_path, monkeypatch):
         """API de releases caida o release inexistente: fallo limpio con el codigo
         HTTP para que la cascada caiga al go build local."""
-        monkeypatch.setattr(bridge_mod, "_gh_token", lambda: "")
+        monkeypatch.setattr(supervisor_mod, "_gh_token", lambda: "")
         monkeypatch.setattr(
-            bridge_mod.requests, "get",
+            supervisor_mod.requests, "get",
             lambda url, headers=None, timeout=None: _RespuestaFalsa(404, text="not found"),
         )
         destino = str(tmp_path / "whatsapp-bridge")
-        ok, msg = bridge_mod._download_release_binary(destino)
+        ok, msg = supervisor_mod._download_release_binary(destino)
         assert not ok and msg == "release: HTTP 404", f"motivo poco claro: {msg}"
         assert not os.path.exists(destino)
 
     def test_release_sin_assets_esperados_no_instala(self, tmp_path, monkeypatch):
         """Release sin el asset de la plataforma o sin checksums.txt: sin verificacion
         posible, no se instala nada."""
-        monkeypatch.setattr(bridge_mod, "_gh_token", lambda: "")
+        monkeypatch.setattr(supervisor_mod, "_gh_token", lambda: "")
         monkeypatch.setattr(
-            bridge_mod.requests, "get",
+            supervisor_mod.requests, "get",
             lambda url, headers=None, timeout=None: _RespuestaFalsa(
                 200, json_data={"assets": []}
             ),
         )
         destino = str(tmp_path / "whatsapp-bridge")
-        ok, msg = bridge_mod._download_release_binary(destino)
+        ok, msg = supervisor_mod._download_release_binary(destino)
         assert not ok and "release sin asset" in msg, f"motivo poco claro: {msg}"
         assert not os.path.exists(destino)
