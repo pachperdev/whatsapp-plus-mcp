@@ -4,6 +4,14 @@ En modo plugin el binario no viene en el repo; el supervisor debe compilarlo con
 la primera vez (a BRIDGE_BIN_PATH) y dar un error accionable si no hay toolchain.
 """
 import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
 
 import whatsapp_mcp.bridge as bridge_mod
 import whatsapp_mcp.supervisor as supervisor_mod
@@ -181,3 +189,216 @@ def test_watcher_termina_con_timeout_persistente(monkeypatch):
             break
         _t.sleep(0.01)
     assert not supervisor_mod._qr_watcher_running, "debio rendirse con timeout persistente"
+
+
+# --- Actualizacion del bridge en modo plugin ---
+
+
+class FakeBridge:
+    """Bridge simulado: responde /api/status con su version y se apaga si obedece."""
+
+    def __init__(self, monkeypatch, tmp_path, required="1.2.0", running=None, installed=None,
+                 obeys=True, fetch_ok=True, logged_in=True):
+        self.running, self.obeys, self.calls = running, obeys, []
+        self.bin = tmp_path / "whatsapp-bridge"
+        if installed is not None:
+            self.bin.write_text("viejo")
+            marker = tmp_path / "whatsapp-bridge.version"
+            marker.unlink(missing_ok=True)
+            if installed:
+                marker.write_text(installed)
+
+        def status():
+            if self.running is None:
+                return {"success": False, "message": "Request error"}
+            return {"success": True, "logged_in": logged_in, **({"version": self.running} if self.running else {})}
+
+        def shutdown():
+            self.calls.append("shutdown")
+            if self.obeys:
+                self.running = None
+            return {"success": True}
+
+        def spawn():
+            self.calls.append("spawn")
+            self.running = required
+            return True, "bridge spawned"
+
+        def fetch(out_path):
+            self.calls.append("fetch")
+            if not fetch_ok:
+                return False, "sin red"
+            with open(out_path, "w") as f:
+                f.write("nuevo")
+            return True, "ok"
+
+        def kill(bin_path):
+            self.calls.append("kill")
+            self.running = None
+            return True
+
+        monkeypatch.setattr(supervisor_mod, "_LEGACY_DRAIN_S", 0)
+        monkeypatch.setattr(supervisor_mod, "_kill_stuck_bridge", kill)
+        monkeypatch.setattr(bridge_mod, "get_status", status)
+        monkeypatch.setattr(bridge_mod, "shutdown_bridge", shutdown)
+        monkeypatch.setattr(supervisor_mod, "spawn_bridge", spawn)
+        monkeypatch.setattr(supervisor_mod, "_fetch_plugin_bridge", fetch)
+        monkeypatch.setattr(supervisor_mod, "BRIDGE_BIN_PATH", str(self.bin))
+        monkeypatch.setattr(supervisor_mod, "BRIDGE_VERSION", required)
+
+
+def test_update_reemplaza_y_relanza_un_bridge_sin_version(tmp_path, monkeypatch):
+    # Los bridges publicados antes de este cambio no informan version ni tienen marca.
+    fake = FakeBridge(monkeypatch, tmp_path, running="", installed="")
+    assert supervisor_mod.update_bridge() == (True, "bridge spawned")
+    assert fake.calls == ["fetch", "shutdown", "spawn"]
+    assert fake.bin.read_text() == "nuevo"
+    assert (tmp_path / "whatsapp-bridge.version").read_text() == "1.2.0"
+    # Ya al dia: una segunda pasada no hace nada.
+    assert supervisor_mod.update_bridge() == (True, "")
+    assert fake.calls == ["fetch", "shutdown", "spawn"]
+
+
+def test_update_parado_reemplaza_sin_arrancarlo(tmp_path, monkeypatch):
+    fake = FakeBridge(monkeypatch, tmp_path, installed="1.1.0")
+    assert supervisor_mod.update_bridge()[0]
+    assert fake.calls == ["fetch"]
+    assert fake.bin.read_text() == "nuevo"
+
+
+def test_update_sin_red_conserva_el_bridge_en_marcha(tmp_path, monkeypatch):
+    fake = FakeBridge(monkeypatch, tmp_path, running="1.1.0", installed="1.1.0", fetch_ok=False)
+    assert supervisor_mod.update_bridge() == (False, "sin red")
+    assert fake.calls == ["fetch"]
+    assert fake.bin.read_text() == "viejo"
+
+
+def test_update_bridge_que_no_se_apaga_no_se_duplica(tmp_path, monkeypatch):
+    fake = FakeBridge(monkeypatch, tmp_path, running="1.1.0", installed="1.1.0", obeys=False)
+    ok, msg = supervisor_mod.update_bridge(shutdown_wait_s=0.01)
+    assert not ok and "whatsapp-bridge" in msg
+    assert "spawn" not in fake.calls and "kill" not in fake.calls
+    assert fake.bin.read_text() == "viejo"
+    assert [p.name for p in tmp_path.glob("*.new*")] == []
+
+
+def test_update_termina_un_bridge_atascado_solo_si_no_hay_sesion(tmp_path, monkeypatch):
+    fake = FakeBridge(monkeypatch, tmp_path, running="", installed="", obeys=False,
+                      logged_in=False)
+    assert supervisor_mod.update_bridge(shutdown_wait_s=0.01) == (True, "bridge spawned")
+    assert fake.calls == ["fetch", "shutdown", "kill", "spawn"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requiere ps")
+def test_kill_stuck_bridge_solo_termina_ese_binario(tmp_path):
+    ours, other = str(tmp_path / "whatsapp-bridge"), str(tmp_path / "whatsapp-bridge-otro")
+    # `cat` espera en stdin; argv[0] es lo que ve `ps`, igual que con el bridge real.
+    cat = shutil.which("cat")
+    procs = [subprocess.Popen([p], executable=cat, stdin=subprocess.PIPE) for p in (ours, other)]
+    try:
+        assert not supervisor_mod._kill_stuck_bridge(str(tmp_path / "whatsapp"))
+        # Con dos procesos del mismo binario no se sabe cual es el atascado.
+        procs.append(subprocess.Popen([ours], executable=cat, stdin=subprocess.PIPE))
+        assert not supervisor_mod._kill_stuck_bridge(ours)
+        assert procs[0].poll() is None
+        procs[2].kill()
+        procs[2].wait()
+        assert supervisor_mod._kill_stuck_bridge(ours)
+        assert procs[0].wait(timeout=5) == -signal.SIGKILL
+        assert procs[1].poll() is None
+    finally:
+        for proc in procs:
+            proc.kill()
+            proc.communicate()
+
+
+def test_update_no_toca_versiones_iguales_nuevas_ni_dev(tmp_path, monkeypatch):
+    for version in ("1.2.0", "1.10.0", "2.0.0", "dev"):
+        # Sin marca ("") manda la version que informa el proceso en marcha.
+        for marker in (version, ""):
+            fake = FakeBridge(monkeypatch, tmp_path, running=version, installed=marker)
+            assert supervisor_mod.update_bridge() == (True, "")
+            assert fake.calls == []
+
+
+def test_update_desactivado_si_el_usuario_administra_el_binario(tmp_path, monkeypatch):
+    fake = FakeBridge(monkeypatch, tmp_path, required="", running="", installed="")
+    assert supervisor_mod.update_bridge() == (True, "")
+    assert fake.calls == []
+
+
+def test_instalacion_nueva_pide_la_version_del_plugin(tmp_path, monkeypatch):
+    target = tmp_path / "bin" / "whatsapp-bridge"
+    tags = []
+
+    def fake_download(out_path, tag=""):
+        tags.append(tag)
+        if tag:
+            return False, "release: HTTP 404"
+        target.parent.mkdir(exist_ok=True)
+        target.write_text("ultimo")
+        return True, "ok"
+
+    monkeypatch.setattr(supervisor_mod, "BRIDGE_VERSION", "1.2.0")
+    monkeypatch.setattr(supervisor_mod, "_download_release_binary", fake_download)
+    monkeypatch.setattr(supervisor_mod.shutil, "which", lambda _: None)
+    assert supervisor_mod.ensure_bridge_binary(str(target))[0]
+    assert tags == ["v1.2.0", ""]
+    # No es la version pedida: sin marca, se reintenta en el proximo arranque.
+    assert supervisor_mod._installed_version(str(target)) == ""
+
+
+def test_update_sin_binario_ni_red_no_apaga_el_bridge_en_marcha(tmp_path, monkeypatch):
+    fake = FakeBridge(monkeypatch, tmp_path, running="1.1.0", fetch_ok=False)
+    assert supervisor_mod.update_bridge() == (False, "sin red")
+    assert fake.calls == ["fetch"]
+
+
+def test_update_simultaneo_actualiza_una_sola_vez(tmp_path, monkeypatch):
+    # Cada ventana de Claude tiene su server MCP: la segunda debe ver lo que hizo la primera.
+    fake = FakeBridge(monkeypatch, tmp_path, running="1.1.0", installed="1.1.0")
+    fetch = supervisor_mod._fetch_plugin_bridge
+
+    def slow_fetch(out_path):
+        time.sleep(0.3)
+        return fetch(out_path)
+
+    monkeypatch.setattr(supervisor_mod, "_fetch_plugin_bridge", slow_fetch)
+    threads = [threading.Thread(target=supervisor_mod.update_bridge) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert fake.calls == ["fetch", "shutdown", "spawn"]
+
+
+def test_install_lock_excluye_a_otro_proceso(tmp_path, monkeypatch):
+    monkeypatch.setattr(supervisor_mod, "BRIDGE_BIN_PATH", str(tmp_path / "whatsapp-bridge"))
+    code = (
+        "import sqlite3, sys\n"
+        "c = sqlite3.connect(sys.argv[1], timeout=0, isolation_level=None)\n"
+        "c.execute('BEGIN EXCLUSIVE')"
+    )
+    cmd = [sys.executable, "-c", code, str(tmp_path / "whatsapp-bridge.lock")]
+    with supervisor_mod._install_lock():
+        assert subprocess.run(cmd, capture_output=True).returncode != 0
+    assert subprocess.run(cmd, capture_output=True).returncode == 0
+
+
+def test_ultimo_release_anota_su_version_real(tmp_path, monkeypatch):
+    class Resp:
+        status_code, content, text = 200, b"bin", ""
+
+        def json(self):
+            asset = supervisor_mod._platform_asset_name()
+            return {"tag_name": "v1.3.0", "assets": [{"name": n, "url": n}
+                                                     for n in (asset, "checksums.txt")]}
+
+    monkeypatch.setattr(supervisor_mod, "BRIDGE_VERSION", "1.2.0")
+    monkeypatch.setattr(supervisor_mod, "_gh_token", lambda: "")
+    monkeypatch.setattr(supervisor_mod.requests, "get", lambda *a, **k: Resp())
+    monkeypatch.setattr(supervisor_mod, "_sha256_matches", lambda *a: True)
+    target = str(tmp_path / "whatsapp-bridge")
+    assert supervisor_mod._download_release_binary(target)[0]
+    assert supervisor_mod._installed_version(target) == "v1.3.0"
+    assert not supervisor_mod._is_outdated("v1.3.0")

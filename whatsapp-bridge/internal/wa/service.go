@@ -37,6 +37,9 @@ import (
 // que vivían en main.go: el estado vive en las instancias inyectadas, no en variables
 // globales del paquete.
 type Service struct {
+	// Version del binario, publicada en /api/status.
+	Version string
+
 	Client *whatsmeow.Client
 	Store  *store.MessageStore
 	Log    waLog.Logger

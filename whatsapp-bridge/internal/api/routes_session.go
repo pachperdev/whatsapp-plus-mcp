@@ -69,6 +69,7 @@ func registerSessionRoutes(mux *http.ServeMux, svc *wa.Service, client *whatsmeo
 		w.Header().Set("Content-Type", "application/json")
 		m := svc.StatusSnapshot()
 		m["success"] = true
+		m["version"] = svc.Version
 		writeJSON(w, m)
 	}))
 

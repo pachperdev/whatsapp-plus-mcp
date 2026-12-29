@@ -27,6 +27,10 @@ import (
 	"whatsapp-client/internal/wa"
 )
 
+// version la fija el build (-ldflags "-X main.version=..."); /api/status la publica para que
+// el supervisor sepa si este bridge quedo atras. "dev" nunca se reemplaza solo.
+var version = "dev"
+
 // storeLockWait supera el drenaje del apagado: en un reciclaje el proceso anterior suelta
 // la sesion recien al terminar de desconectarse.
 const storeLockWait = 10 * time.Second
@@ -126,6 +130,8 @@ func run() error {
 
 	// Servicio con la lógica stateful de WhatsApp (estado en memoria inyectado, no global).
 	svc := wa.NewService(client, messageStore, logger, cfg.StoreDir, validator)
+
+	svc.Version = version
 
 	// El dispatcher de eventos es lógica de dominio: vive en wa (Service.HandleEvent),
 	// junto a los handlers que invoca. main solo lo registra.
