@@ -16,7 +16,7 @@ Forked from [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp).
 - **The plugin now updates its own bridge.** An installed bridge was never replaced, so plugin
   updates kept running the old binary. The bridge now reports its version in `/api/status`, and
   the server replaces one older than the plugin (release `v<plugin version>`, or a local build)
-  and restarts it with the session preserved. It never downgrades, and leaves `dev` builds and
+  and restarts it with the session preserved. It never downgrades, and leaves running `dev` builds and
   an explicit `WHATSAPP_BRIDGE_BIN` alone. Releases must be tagged with the plugin version.
 
 ### Changed
