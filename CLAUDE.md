@@ -28,7 +28,7 @@ Every action-style tool is three small pieces, all following the same shape:
 Event-driven features (incoming edits, votes, presence, ban status) instead add a `case` to the dispatcher in `internal/wa/dispatcher.go` (`Service.HandleEvent`) and a handler method in `internal/wa/events.go` that persists to SQLite. `Build*`-based sends (`BuildEdit`, `BuildRevoke`, `BuildPollCreation`, `BuildPollVote`) all go out via `SendMessage`. For available whatsmeow methods, see the [whatsmeow docs](https://pkg.go.dev/go.mau.fi/whatsmeow) or the existing handlers as templates.
 
 ### Single instance (invariant)
-The bridge reserves its port (`app.Listen`) **before** touching the WhatsApp session and exits with an error if it is taken. Never connect first: two processes on one session evict each other (`StreamReplaced`). SIGINT, SIGTERM and `/api/shutdown` cancel one shared context that every phase honours, QR pairing included.
+The bridge takes the store lock (`app.LockStore`, one process per session, released only after disconnecting) and reserves its port (`app.Listen`) **before** touching the WhatsApp session, and exits with an error if either is taken. `app.Serve` owns the shutdown order: drain HTTP, disconnect, release the lock. Never connect first: two processes on one session evict each other (`StreamReplaced`). SIGINT, SIGTERM and `/api/shutdown` cancel one shared context that every phase honours, QR pairing included.
 
 ### Security model (important — not optional)
 - The bridge binds **loopback only** (`127.0.0.1:8080`), never `0.0.0.0`. The bind address (`WHATSAPP_BRIDGE_ADDR`) is validated to be loopback at startup (`internal/config`).
