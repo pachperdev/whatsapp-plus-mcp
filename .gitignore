@@ -9,6 +9,8 @@ whatsapp.log
 # (-o whatsapp-bridge) y el del módulo (whatsapp-client) que produce `go build`.
 whatsapp-bridge/whatsapp-bridge
 whatsapp-bridge/whatsapp-client
+# Versión, bloqueos y marcas que el supervisor deja junto al binario.
+whatsapp-bridge/whatsapp-bridge.*
 
 # Guía de trabajo INTERNA (roadmap/log de desarrollo). No es documentación pública
 # ni va al repo de publicación; se mantiene solo en local.

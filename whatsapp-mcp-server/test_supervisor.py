@@ -495,10 +495,63 @@ def test_al_iniciar_solo_arranca_el_bridge_con_una_cuenta_vinculada(
     monkeypatch.setattr(supervisor_mod, "WHATSAPP_DB_PATH", str(db))
     monkeypatch.setattr(supervisor_mod, "BRIDGE_VERSION", version)
     monkeypatch.setattr(
-        supervisor_mod, "ensure_bridge", lambda: calls.append("ensure") or {"ok": True}
+        supervisor_mod, "ensure_bridge",
+        lambda only_if_linked: calls.append("ensure") or {"ok": True},
     )
     monkeypatch.setattr(supervisor_mod, "update_bridge", lambda: calls.append("update") or (True, ""))
     supervisor_mod.start_bridge_in_background().join(5)
     # ensure_bridge ya actualiza; sin cuenta, el plugin conserva solo la actualizacion.
     assert calls == (["ensure"] if starts else ["update"] if version else [])
     assert db.exists() is (devices is not None), "consultar la sesion no debe crear el store"
+
+
+def test_varias_ventanas_lanzan_un_solo_bridge(tmp_path, monkeypatch):
+    """Uno de mas quedaria a la espera del store y ocuparia el lugar del que se apague."""
+    fake = FakeBridge(monkeypatch, tmp_path)
+
+    def slow_spawn():
+        fake.calls.append("spawn")
+        threading.Timer(0.3, lambda: setattr(fake, "running", "1.2.0")).start()
+        return True, "bridge spawned"
+
+    monkeypatch.setattr(supervisor_mod, "spawn_bridge", slow_spawn)
+    results = []
+    threads = [
+        threading.Thread(target=lambda: results.append(supervisor_mod.ensure_bridge()))
+        for _ in range(3)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert fake.calls == ["spawn"]
+    assert [r["ok"] for r in results] == [True] * 3
+
+
+def test_no_arranca_si_la_cuenta_se_desvincula_mientras_espera_su_turno(tmp_path, monkeypatch):
+    fake = FakeBridge(monkeypatch, tmp_path, installed="1.2.0")
+    db = tmp_path / "whatsapp.db"
+    _session_db(db, 1)
+    monkeypatch.setattr(supervisor_mod, "WHATSAPP_DB_PATH", str(db))
+    with supervisor_mod._launch_lock(1):
+        thread = supervisor_mod.start_bridge_in_background()
+        time.sleep(0.3)
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("DELETE FROM whatsmeow_device")
+    thread.join(10)
+    assert fake.calls == []
+
+
+def test_store_dir_mueve_tambien_las_rutas_de_lectura(tmp_path):
+    """El bridge escribe donde dice WHATSAPP_STORE_DIR: el server debe leer ahi."""
+    code = (
+        "from whatsapp_mcp import config as c; "
+        "print(c.STORE_DIR, c.MESSAGES_DB_PATH, c.WHATSAPP_DB_PATH, c.BRIDGE_TOKEN_PATH, sep='\\n')"
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("WHATSAPP_")}
+    out = subprocess.run(
+        [sys.executable, "-c", code], env={**env, "WHATSAPP_STORE_DIR": str(tmp_path)},
+        capture_output=True, text=True, check=True, cwd=os.path.dirname(__file__),
+    ).stdout.split("\n")
+    names = ["messages.db", "whatsapp.db", ".bridge_token"]
+    assert out[:4] == [str(tmp_path), *(str(tmp_path / n) for n in names)]

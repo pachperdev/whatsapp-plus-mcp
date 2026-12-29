@@ -193,7 +193,7 @@ class TestEnsureBridge:
 
     def test_sin_bridge_spawnea_y_pollea_hasta_sano(self, monkeypatch):
         """Sin bridge respondiendo: spawn + poll de /api/status hasta que sirva."""
-        estados = iter([{"success": False}, {"success": True}, {"success": True}])
+        estados = iter([{"success": False}, {"success": False}, {"success": True}])
         monkeypatch.setattr(bridge_mod, "get_status", lambda: next(estados))
         spawns = []
         monkeypatch.setattr(supervisor_mod, "spawn_bridge", lambda: spawns.append(1) or (True, ""))

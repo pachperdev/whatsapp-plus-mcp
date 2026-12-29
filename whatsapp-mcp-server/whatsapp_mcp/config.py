@@ -42,6 +42,9 @@ else:
     _DEFAULT_BRIDGE_BIN = os.path.join(BRIDGE_SRC_DIR, "whatsapp-bridge")
     _DEFAULT_MODELS_DIR = os.path.join(_STORE_DIR, "models")
 
+# Misma env var que entiende el bridge: ambos procesos deben apuntar al mismo store.
+_STORE_DIR = os.environ.get("WHATSAPP_STORE_DIR") or _STORE_DIR
+
 # Config por variables de entorno con defaults segun el modo. Los env vars explicitos
 # siempre ganan (tests, layouts a medida, otros agentes MCP).
 MESSAGES_DB_PATH = os.environ.get("WHATSAPP_MESSAGES_DB", os.path.join(_STORE_DIR, "messages.db"))
@@ -54,9 +57,8 @@ BRIDGE_TOKEN_PATH = os.environ.get(
 )
 
 # --- Modo supervisor (login autogestionado / plug-and-play) ---
-# Directorio del store que se le pasa al bridge lanzado por el supervisor. Respeta la
-# misma env var que entiende el bridge, para que ambos procesos apunten al mismo store.
-STORE_DIR = os.environ.get("WHATSAPP_STORE_DIR", os.path.normpath(_STORE_DIR))
+# Directorio del store que se le pasa al bridge lanzado por el supervisor.
+STORE_DIR = os.path.normpath(_STORE_DIR)
 # Binario del bridge. En modo repo: el compilado junto al repo (`go build -o whatsapp-bridge`).
 # En modo plugin: ~/.whatsapp-mcp/bin/ (sobrevive updates del plugin; el supervisor lo
 # auto-compila desde BRIDGE_SRC_DIR si falta y hay toolchain Go).

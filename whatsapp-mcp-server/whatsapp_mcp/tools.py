@@ -1141,7 +1141,7 @@ def login_with_qr(open_preview: bool = True) -> List[Any]:
 def shutdown_bridge() -> Dict[str, Any]:
     """Gracefully shut down the WhatsApp bridge process (the session is preserved).
 
-    The next tool that needs the bridge (e.g. login_with_qr) will start it again. Useful
+    login_with_qr, or the next start of this server, will start it again. Useful
     to recycle a misbehaving bridge without touching the WhatsApp session/credentials.
     """
     return bridge.shutdown_bridge()

@@ -17,8 +17,7 @@ import subprocess
 import threading
 import time
 from contextlib import closing, contextmanager
-from pathlib import Path
-from typing import Any, Dict, Iterator, Tuple
+from typing import Any, ContextManager, Dict, Iterator, Tuple
 
 import requests
 
@@ -182,20 +181,31 @@ _UPDATE_WAIT_S = 60.0
 
 
 @contextmanager
-def _install_lock(timeout_s: float) -> Iterator[None]:
-    """Un solo instalador a la vez, entre hilos y entre procesos.
+def _exclusive_lock(path: str, timeout_s: float) -> Iterator[None]:
+    """Un solo titular a la vez, entre hilos y entre procesos.
 
     Cada ventana de Claude corre su propio server MCP y todas comparten el bridge. Como en
     el bridge, es una transaccion EXCLUSIVE: el sistema la suelta si el proceso muere.
     """
-    os.makedirs(os.path.dirname(BRIDGE_BIN_PATH) or ".", exist_ok=True)
-    conn = sqlite3.connect(BRIDGE_BIN_PATH + ".lock", timeout=timeout_s, isolation_level=None)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    conn = sqlite3.connect(path, timeout=timeout_s, isolation_level=None)
     with closing(conn):
         try:
             conn.execute("BEGIN EXCLUSIVE")
         except sqlite3.OperationalError as e:
-            raise TimeoutError(f"otra ventana lo esta instalando ({e})") from e
+            raise TimeoutError(f"otra ventana lo esta haciendo ({e})") from e
         yield
+
+
+def _install_lock(timeout_s: float) -> ContextManager[None]:
+    """Protege el binario instalado."""
+    return _exclusive_lock(BRIDGE_BIN_PATH + ".lock", timeout_s)
+
+
+def _launch_lock(timeout_s: float) -> ContextManager[None]:
+    """Protege "no hay bridge, lanzo uno y espero a que responda". Se toma ANTES que
+    _install_lock, nunca al reves: lanzar puede requerir instalar."""
+    return _exclusive_lock(BRIDGE_BIN_PATH + ".launch.lock", timeout_s)
 
 
 def _fetch_plugin_bridge(out_path: str) -> Tuple[bool, str]:
@@ -453,12 +463,15 @@ def _stop_old_bridge(st: Dict[str, Any], shutdown_wait_s: float) -> Tuple[bool, 
 
 
 def _has_linked_account() -> bool:
-    """True si el store guarda una cuenta vinculada. Solo lectura: no crea el archivo."""
+    """True si el store guarda una cuenta vinculada."""
+    if not os.path.isfile(WHATSAPP_DB_PATH):
+        return False  # sqlite3.connect crearia el archivo
     try:
-        uri = f"{Path(WHATSAPP_DB_PATH).absolute().as_uri()}?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
+        # Sin mode=ro: tras un cierre abrupto hay que poder recuperar el journal pendiente.
+        with closing(sqlite3.connect(WHATSAPP_DB_PATH, timeout=5)) as conn:
             return conn.execute("SELECT 1 FROM whatsmeow_device LIMIT 1").fetchone() is not None
-    except sqlite3.Error:
+    except sqlite3.Error as e:
+        logger.warning(f"no se pudo leer la sesion de WhatsApp: {e}")
         return False
 
 
@@ -472,7 +485,7 @@ def start_bridge_in_background() -> threading.Thread:
     def run() -> None:
         if _has_linked_account():
             with _login_lock:  # un login simultaneo lanzaria un segundo bridge
-                result = ensure_bridge()
+                result = ensure_bridge(only_if_linked=True)
             ok, msg = result["ok"], result.get("message", "")
         elif BRIDGE_VERSION:
             ok, msg = update_bridge()
@@ -491,13 +504,14 @@ _UPDATE_RETRY_S = 600.0
 _update_retry_at = 0.0
 
 
-def ensure_bridge(timeout_s: float = 20.0) -> Dict[str, Any]:
+def ensure_bridge(timeout_s: float = 20.0, only_if_linked: bool = False) -> Dict[str, Any]:
     """Garantiza un bridge respondiendo en el puerto configurado.
 
     Health check primero: si /api/status responde, se ADOPTA ese bridge (la validacion
     previa que evita conexiones duplicadas). Si no responde, lanza el binario y espera
     a que la API sirva. Devuelve {"ok", "spawned", "status", "message"}.
     Antes reemplaza un bridge anterior al plugin; si no puede, sigue con el que haya.
+    Con `only_if_linked` no lanza nada si la cuenta dejo de estar vinculada.
     """
     global _update_retry_at
     st = bridge.get_status()
@@ -509,6 +523,20 @@ def ensure_bridge(timeout_s: float = 20.0) -> Dict[str, Any]:
         st = bridge.get_status()
     if st.get("success"):
         return {"ok": True, "spawned": False, "status": st}
+    try:
+        with _launch_lock(_INSTALL_WAIT_S):
+            return _launch_bridge(timeout_s, only_if_linked)
+    except (OSError, sqlite3.Error) as e:
+        return {"ok": False, "spawned": False, "status": {}, "message": f"no se pudo lanzar el bridge: {e}"}
+
+
+def _launch_bridge(timeout_s: float, only_if_linked: bool) -> Dict[str, Any]:
+    # Otra ventana pudo lanzarlo, o el usuario cerrar sesion, mientras se esperaba el turno.
+    st = bridge.get_status()
+    if st.get("success"):
+        return {"ok": True, "spawned": False, "status": st}
+    if only_if_linked and not _has_linked_account():
+        return {"ok": True, "spawned": False, "status": {}}
     ok, msg = spawn_bridge()
     if not ok:
         return {"ok": False, "spawned": False, "status": {}, "message": msg}

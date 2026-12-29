@@ -21,6 +21,9 @@ Forked from [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp).
 - **The server now starts the bridge when it starts**, if an account is already linked. Closing
   Claude could also stop the bridge, and nothing received messages until the next
   `login_with_qr`. Without a linked account nothing is launched, so no QR pairing opens unasked.
+  Several windows opening at once launch a single bridge, and a bridge started offline keeps
+  retrying instead of exiting.
+- `WHATSAPP_STORE_DIR` alone now also moves the paths the Python server reads, as documented.
 
 ### Changed
 
