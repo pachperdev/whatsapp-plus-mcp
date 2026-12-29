@@ -63,7 +63,7 @@ go build -o whatsapp-bridge    # build binary
 cd whatsapp-mcp-server
 uv run main.py                 # expects the bridge running + DB at ../whatsapp-bridge/store/messages.db
 ```
-Dependencies (`pyproject.toml`): `mcp[cli]`, `requests`, `httpx`; Python `>=3.11`. The server uses a global `requests.Session()` for keep-alive pooling to the bridge.
+Dependencies (`pyproject.toml`): `mcp[cli]` (SDK 2.x), `requests`, `qrcode`; Python `>=3.11`. The server uses a global `requests.Session()` for keep-alive pooling to the bridge.
 
 ## MCP Tools (67)
 

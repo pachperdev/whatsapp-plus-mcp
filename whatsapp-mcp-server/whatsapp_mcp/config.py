@@ -72,9 +72,10 @@ def _plugin_version() -> str:
         return ""
 
 
+PLUGIN_VERSION = _plugin_version()
 # Version del bridge que exige este plugin: el supervisor reemplaza uno anterior. Vacia =
 # el usuario administra su binario (modo repo o WHATSAPP_BRIDGE_BIN explicito).
-BRIDGE_VERSION = _plugin_version() if PLUGIN_MODE and "WHATSAPP_BRIDGE_BIN" not in os.environ else ""
+BRIDGE_VERSION = PLUGIN_VERSION if PLUGIN_MODE and "WHATSAPP_BRIDGE_BIN" not in os.environ else ""
 # Log del bridge cuando lo lanza el supervisor (su stdout deja de ser una terminal).
 BRIDGE_LOG_PATH = os.environ.get("WHATSAPP_BRIDGE_LOG", os.path.join(STORE_DIR, "bridge.log"))
 # Repo GitHub del que se descargan los binarios precompilados del bridge (GitHub

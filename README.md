@@ -23,7 +23,7 @@ Dos procesos cooperando en tu máquina:
 ```
 ┌──────────────────┐   MCP (stdio)   ┌───────────────────┐   REST loopback    ┌────────────────┐
 │ Agente (Claude,  │ ◄─────────────► │ Servidor MCP      │ ◄────────────────► │ Bridge Go      │ ◄──► WhatsApp
-│ Cursor, Gemini…) │                 │ (Python/FastMCP)  │   127.0.0.1:8080   │ (whatsmeow)    │
+│ Cursor, Gemini…) │                 │ (Python/MCP SDK)  │   127.0.0.1:8080   │ (whatsmeow)    │
 └──────────────────┘                 └───────────────────┘   + X-Auth-Token   └────────────────┘
                                         │ lecturas directas                      │ sesión + historial
                                         ▼                                        ▼

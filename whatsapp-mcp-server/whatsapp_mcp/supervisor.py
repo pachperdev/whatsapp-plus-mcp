@@ -429,6 +429,10 @@ def ensure_bridge(timeout_s: float = 20.0) -> Dict[str, Any]:
     }
 
 
+# Las tools corren en paralelo: dos logins a la vez se reciclarian el bridge mutuamente.
+_login_lock = threading.Lock()
+
+
 def acquire_login_qr(
     max_recycles: int = 2, qr_wait_s: float = 15.0, recycle_wait_s: float = 2.0
 ) -> Dict[str, Any]:
@@ -447,6 +451,11 @@ def acquire_login_qr(
     respawn). Se expone como parametro para que los tests lo pongan en 0 y no paguen
     la espera real (~2s por reciclaje); el default preserva el comportamiento de prod.
     """
+    with _login_lock:
+        return _acquire_login_qr(max_recycles, qr_wait_s, recycle_wait_s)
+
+
+def _acquire_login_qr(max_recycles: int, qr_wait_s: float, recycle_wait_s: float) -> Dict[str, Any]:
     ensured = ensure_bridge()
     if not ensured["ok"]:
         return {"ok": False, "message": ensured.get("message", "bridge unavailable")}
